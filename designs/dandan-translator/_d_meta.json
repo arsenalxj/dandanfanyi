@@ -1,0 +1,18 @@
+{
+  "type": "design",
+  "designSystems": [],
+  "primaryDesignSystem": null,
+  "assets": {
+    "蛋蛋翻译菜单栏原型": {
+      "versions": [
+        {
+          "path": "Dandan Prototype.html",
+          "createdAt": "2026-10-13T07:00:18.518Z",
+          "status": "needs-review"
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-10-13T07:00:18.518Z",
+  "updatedAt": "2026-10-13T07:22:34.419Z"
+}

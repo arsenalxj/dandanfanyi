@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+dist/
+.DS_Store
+.env
+.env.*
+# skills/ 是第三方技能仓库 clone（含独立 .git），不属于本项目源码
+skills/
