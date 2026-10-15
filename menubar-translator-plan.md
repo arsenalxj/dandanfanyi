@@ -58,8 +58,9 @@
 
 - 新增 `Sources/Dandan/AppMain.swift`（`@main` 入口）与 `AppDelegate.swift`。生命周期由 `NSApplication`/`NSApplicationDelegate` 管理；这一步启动只创建并强引用一个 `NSStatusItem`，步骤 4 再接入热键。启动不打开窗口、不读钥匙串、不初始化网络 session、不请求接口。创建系统 App/Quit 与 Edit 菜单，确保纯代码 AppKit 中的 ⌘X/C/V/A/Z 和 ⌘Q 正常工作。
 - 状态栏按钮用 SF Symbol `character.bubble`、template image 和可访问性名称“蛋蛋翻译”；符号不可用时显示文字“译”。左击切换弹窗显示状态；热键只打开/聚焦，不反复切换关闭。工具提示包含 `⌃⌥⌘T`。
-- 首次打开才创建一个 `NSPopover` 和 `TranslationViewController`，之后复用。`behavior = .transient`，`animates = false`，固定内容大小 420×480 pt；以 `statusItem.button.bounds` 和 button 为 anchor 调用 `show(relativeTo:of:preferredEdge: .minY)`，不自行按主屏幕坐标摆放。激活 app 并让输入框成为 first responder。点击外部或 Esc 关闭，但不退出程序；不支持拖出为独立窗口。
+- 首次打开才创建一个 `NSPopover` 和 `TranslationViewController`，之后复用。`behavior = .transient`，`animates = false`，内容宽度 420pt、高度下限 480pt，随译文区内容按需增高；设置页固定使用 480pt 基准高度，返回翻译页恢复结果所需高度。以 `statusItem.button.bounds` 和 button 为 anchor 调用 `show(relativeTo:of:preferredEdge: .minY)`，不自行按主屏幕坐标摆放。激活 app，让输入框成为 first responder 并全选已有原文；从设置返回翻译页同样全选。点击外部或 Esc 关闭，但不退出程序；不支持拖出为独立窗口。
 - 新增 `Sources/Dandan/TranslationViewController.swift`：用 `NSStackView`/Auto Layout、系统字体和系统颜色，视觉风格采用原型定稿的极简方向 C（见 `designs/dandan-translator/`）。自上而下为标题“蛋蛋翻译”及“设置”、可滚动纯文本输入区、“机器翻译”主按钮及“AI 翻译”次按钮、服务/状态标签、两个各自独立的可滚动只读但可选择的译文区（上：阿里云机器翻译；下：Qwen-MT-Flash，未请求时显示占位）、底部快捷键提示及“退出”。AI 按钮 tooltip 明示 `Qwen-MT-Flash · 仅点击调用`。控件 accessibility identifier 固定为 `sourceText`、`alibabaTranslate`、`qwenTranslate`、`alibabaResult`、`qwenResult`、`settings`、`quit`；翻译动作在步骤 3 接入。
+- 两个译文区各自按内容确定高度，最大 240pt，超限才滚动；使用顶部原点的文档容器，新结果始终从顶部显示，保留服务返回的段落与空行。修改原文清空结果后恢复占位行高度，弹窗缩回 480pt 下限。
 - 翻译方向由 app 层自动判定：原文（去除首尾空白后）含任一 CJK 字符（`\u{4E00}`–`\u{9FFF}` 及扩展区）→ 目标英文，否则 → 目标中文；界面上以状态标签展示当前判定方向。不写 `UserDefaults`，没有可记忆的语言设置。输入和译文只在进程内保留，不存磁盘；不自动读取剪贴板。普通 Enter 插入换行，主按钮绑定 ⌘↩，输入法组合期间不截获候选确认；AI 无全局或输入快捷键。
 - 正常关闭弹窗保留当前原文、方向、结果。由系统负责 anchor 随菜单栏和屏幕移动。用户选择始终贴菜单栏图标：Apple 明确 positioning view 不可见时 show 不生效，此时先显露菜单栏图标再使用快捷键，保持单一弹窗。
 

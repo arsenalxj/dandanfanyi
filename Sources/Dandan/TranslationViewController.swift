@@ -50,6 +50,10 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     private var credentialsLoading = false
     private var isBusy = false
     private var activeService: Service?
+    /// 内容高度变化时回调，参数为翻译页完整内容高度，由 AppDelegate 调整弹窗尺寸。
+    var onPreferredHeightChange: ((CGFloat) -> Void)?
+    private var resultsStack: NSStackView!
+    private var qwenSeparator: NSBox!
     private let alibabaPane = TranslationResultPane(source: "阿里云机器翻译", placeholder: "机器翻译结果", identifier: "alibabaResult")
     private let qwenPane = TranslationResultPane(source: "Qwen-MT-Flash", placeholder: "AI 翻译结果 · 仅点击调用", identifier: "qwenResult")
     private let alibabaButton = NSButton(title: "机器翻译", target: nil, action: nil)
@@ -142,17 +146,27 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         results.alignment = .leading
         results.spacing = 8
         append(alibabaPane, to: results)
-        append(separator(), to: results)
+        qwenSeparator = separator()
+        append(qwenSeparator, to: results)
         append(qwenPane, to: results)
-        alibabaPane.heightAnchor.constraint(equalTo: qwenPane.heightAnchor).isActive = true
-        alibabaPane.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        // 面板高度由内容决定，剩余空间由吸底占位视图吸收。
+        let resultsSpacer = NSView()
+        resultsSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .vertical)
+        append(resultsSpacer, to: results)
         results.setContentHuggingPriority(.defaultLow, for: .vertical)
         results.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        resultsStack = results
         append(results, to: stack)
         stack.setCustomSpacing(8, after: results)
         for pane in [alibabaPane, qwenPane] {
             pane.textView.onClose = { [weak self] in self?.onClose?() }
         }
+        alibabaPane.onContentHeightChange = { [weak self] in self?.updatePreferredHeight() }
+        qwenPane.onContentHeightChange = { [weak self] in
+            self?.refreshQwenVisibility()
+            self?.updatePreferredHeight()
+        }
+        refreshQwenVisibility()
 
         append(separator(), to: stack)
         configure(quitButton, identifier: "quit", action: #selector(quit(_:)))
@@ -178,10 +192,26 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     func focusInput() {
         _ = view
         view.window?.makeFirstResponder(sourceTextView)
+        sourceTextView.selectAll(nil)
     }
 
     func cancelTranslation() {
         requestTask?.cancel()
+    }
+
+    /// AI 结果区只在本次原文下有译文或错误时出现，未调用 AI 时不占空间。
+    private func refreshQwenVisibility() {
+        let visible = !qwenPane.textView.string.isEmpty || !qwenPane.errorLabel.stringValue.isEmpty
+        qwenPane.isHidden = !visible
+        qwenSeparator.isHidden = !visible
+    }
+
+    /// 结果区高度随内容变化后，计算翻译页的完整目标高度并通知弹窗调整。
+    private func updatePreferredHeight() {
+        _ = view
+        let fitting = resultsStack.fittingSize.height
+        guard fitting > 0, abs(resultsStack.frame.height - fitting) > 0.5 else { return }
+        onPreferredHeightChange?(view.frame.height - resultsStack.frame.height + fitting)
     }
 
     func textDidChange(_ notification: Notification) {
@@ -355,15 +385,25 @@ private final class TranslationTextView: NSTextView {
     }
 }
 
+/// 翻转坐标系的容器：保证滚动原点恒为顶部，矮内容顶部对齐，避免非翻转坐标下锚定位置随历史漂移。
+@MainActor
+private final class FlippedStackView: NSStackView {
+    override var isFlipped: Bool { true }
+}
+
 @MainActor
 private final class TranslationResultPane: NSView {
+    /// 译文区最大高度，超出后滚动查看。
+    private static let maxTextHeight: CGFloat = 240
     let sourceLabel: NSTextField
     let errorLabel = NSTextField(wrappingLabelWithString: "")
     let textView: TranslationTextView
     private let scroll: NSScrollView
-    private let document = NSStackView()
+    private let document = FlippedStackView()
     private var textHeight: NSLayoutConstraint!
+    private var scrollHeight: NSLayoutConstraint!
     private var layoutWidth: CGFloat = 0
+    var onContentHeightChange: (() -> Void)?
 
     init(source: String, placeholder: String, identifier: String) {
         sourceLabel = label(source, size: 10, color: .tertiaryLabelColor)
@@ -389,6 +429,8 @@ private final class TranslationResultPane: NSView {
         append(errorLabel, to: document)
         textHeight = textView.heightAnchor.constraint(equalToConstant: 24)
         textHeight.isActive = true
+        scrollHeight = scroll.heightAnchor.constraint(equalToConstant: 24)
+        scrollHeight.isActive = true
         sourceLabel.translatesAutoresizingMaskIntoConstraints = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
         addSubview(sourceLabel)
@@ -414,14 +456,14 @@ private final class TranslationResultPane: NSView {
     override func layout() {
         super.layout()
         let width = scroll.contentSize.width
-        if width > 0, width != layoutWidth { updateTextHeight(width: width) }
+        // 布局中重算只更新高度，不回调外层：避免在布局过程里改窗口尺寸造成重入。
+        if width > 0, width != layoutWidth { updateTextHeight(width: width, notify: false) }
     }
 
     func setResult(_ text: String) {
         textView.string = text
         textView.needsDisplay = true
         setError(nil)
-        updateTextHeight(width: scroll.contentSize.width)
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
     }
@@ -429,16 +471,16 @@ private final class TranslationResultPane: NSView {
     func setError(_ error: String?) {
         errorLabel.stringValue = error ?? ""
         errorLabel.isHidden = error == nil
+        updateTextHeight(width: layoutWidth > 0 ? layoutWidth : scroll.contentSize.width, notify: true)
     }
 
     func clear() {
         textView.string = ""
         textView.needsDisplay = true
         setError(nil)
-        updateTextHeight(width: scroll.contentSize.width)
     }
 
-    private func updateTextHeight(width: CGFloat) {
+    private func updateTextHeight(width: CGFloat, notify: Bool) {
         let width = width > 0 ? width : 388
         layoutWidth = width
         errorLabel.preferredMaxLayoutWidth = width
@@ -446,6 +488,9 @@ private final class TranslationResultPane: NSView {
         container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
         manager.ensureLayout(for: container)
         textHeight.constant = max(24, ceil(manager.usedRect(for: container).height) + 2 * textView.textContainerInset.height)
+        let errorHeight = errorLabel.isHidden ? 0 : ceil(errorLabel.fittingSize.height) + document.spacing
+        scrollHeight.constant = min(textHeight.constant + errorHeight, Self.maxTextHeight)
+        if notify { onContentHeightChange?() }
     }
 }
 

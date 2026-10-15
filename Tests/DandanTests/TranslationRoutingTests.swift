@@ -169,18 +169,20 @@ final class TranslationRoutingTests: XCTestCase, @unchecked Sendable {
     }
 }
 
-private struct RoutingRequest {
+struct RoutingRequest {
     let service: String
     let source: String
     let target: String
     let model: String?
 }
 
-private final class RoutingState: @unchecked Sendable {
+final class RoutingState: @unchecked Sendable {
     private let lock = NSLock()
     private var log: [RoutingRequest] = []
     private var machineFailure = false
     private var aiFailure = false
+    private var machineText = "机器翻译成功"
+    private var aiText = "AI 翻译成功"
     var requests: [RoutingRequest] { lock.lock(); defer { lock.unlock() }; return log }
     var failMachine: Bool {
         get { lock.lock(); defer { lock.unlock() }; return machineFailure }
@@ -190,6 +192,15 @@ private final class RoutingState: @unchecked Sendable {
         get { lock.lock(); defer { lock.unlock() }; return aiFailure }
         set { lock.lock(); aiFailure = newValue; lock.unlock() }
     }
+    /// 自定义返回译文，供布局回归测试注入长文本。
+    var machineTranslated: String {
+        get { lock.lock(); defer { lock.unlock() }; return machineText }
+        set { lock.lock(); defer { lock.unlock() }; machineText = newValue }
+    }
+    var aiTranslated: String {
+        get { lock.lock(); defer { lock.unlock() }; return aiText }
+        set { lock.lock(); defer { lock.unlock() }; aiText = newValue }
+    }
     func response(_ request: URLRequest, body: Data) throws -> (Int, Data) {
         lock.lock(); defer { lock.unlock() }
         if request.url?.host == "mt.cn-hangzhou.aliyuncs.com" {
@@ -198,17 +209,21 @@ private final class RoutingState: @unchecked Sendable {
                 return (String(parts[0]), String(parts[1]).removingPercentEncoding!)
             })
             log.append(RoutingRequest(service: "machine", source: fields["SourceText"]!, target: fields["TargetLanguage"]!, model: nil))
-            return (200, Data((machineFailure ? #"{"Code":10009,"Message":"Auth failed"}"# : #"{"Code":200,"Data":{"Translated":"机器翻译成功"}}"#).utf8))
+            let data = machineFailure ? Data(#"{"Code":10009,"Message":"Auth failed"}"#.utf8)
+                : try JSONSerialization.data(withJSONObject: ["Code": 200, "Data": ["Translated": machineText]])
+            return (200, data)
         }
         let json = try JSONSerialization.jsonObject(with: body) as! [String: Any]
         let messages = json["messages"] as! [[String: Any]]
         let options = json["translation_options"] as! [String: String]
         log.append(RoutingRequest(service: "ai", source: messages[0]["content"] as! String, target: options["target_lang"]!, model: json["model"] as? String))
-        return (aiFailure ? 401 : 200, Data((aiFailure ? #"{"error":{"code":"invalid_api_key","message":"Invalid API key"}}"# : #"{"model":"qwen-mt-flash","choices":[{"finish_reason":"stop","message":{"content":"AI 翻译成功"}}]}"#).utf8))
+        let data = aiFailure ? Data(#"{"error":{"code":"invalid_api_key","message":"Invalid API key"}}"#.utf8)
+            : try JSONSerialization.data(withJSONObject: ["model": "qwen-mt-flash", "choices": [["finish_reason": "stop", "message": ["content": aiText]]]])
+        return (aiFailure ? 401 : 200, data)
     }
 }
 
-private final class RoutingRegistry: @unchecked Sendable {
+final class RoutingRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var states: [String: RoutingState] = [:]
     func add(_ state: RoutingState, id: String) { lock.lock(); states[id] = state; lock.unlock() }
@@ -217,7 +232,7 @@ private final class RoutingRegistry: @unchecked Sendable {
 }
 
 // 每份 session 使用独立 UUID fixture；不跨测试复用响应状态或日志。
-private final class RoutingProtocol: URLProtocol, @unchecked Sendable {
+final class RoutingProtocol: URLProtocol, @unchecked Sendable {
     static let registry = RoutingRegistry()
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }

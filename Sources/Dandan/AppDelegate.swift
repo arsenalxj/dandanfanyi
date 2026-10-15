@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let client: TranslationClient?
     private var credentials: APICredentials?
     private var loadTask: Task<Void, Never>?
+    /// 翻译页当前目标高度；设置页固定使用基准高度，避免继承翻译结果撑高的尺寸。
+    private var translationHeight: CGFloat = 480
 
     init(credentialStore: CredentialStore? = nil, client: TranslationClient? = nil) {
         self.credentialStore = credentialStore
@@ -78,6 +80,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         translator.onSettings = { [weak self] in self?.showSettings() }
         translator.onQuit = { NSApplication.shared.terminate(nil) }
         translator.onClose = { [weak self] in self?.closePopover() }
+        // 弹窗高度下限保持 480，译文超出时按需长高，避免输入清空结果时窗口抖动。
+        translator.onPreferredHeightChange = { [weak self] height in
+            guard let self else { return }
+            translationHeight = max(480, ceil(height))
+            applyPopoverSize(translationHeight)
+        }
         self.translator = translator
         let store = credentialStore ?? CredentialStore()
         credentialStore = store
@@ -130,13 +138,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let settings else { return }
         if let credentials { settings.updateCredentials(credentials) }
         pages?.display(settings)
+        applyPopoverSize(480)
         settings.focusFirstField()
     }
 
     private func showTranslation() {
         guard let translator else { return }
         pages?.display(translator)
+        applyPopoverSize(translationHeight)
         translator.focusInput()
+    }
+
+    private func applyPopoverSize(_ height: CGFloat) {
+        let size = NSSize(width: 420, height: height)
+        if popover?.contentSize != size { popover?.contentSize = size }
     }
 
     private func createMenus() {
