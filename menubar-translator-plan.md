@@ -1,7 +1,7 @@
 # 轻量 macOS 菜单栏翻译工具
 
 ## Context
-用户要求原生 macOS 自用翻译 app：体积小、低内存、启动快；菜单栏图标点击后在图标下方打开窗口。统一“翻译”入口对英文短词、短语优先查 ECDICT 离线词库，未收录时继续阿里云机器翻译；中文和明显句子直接机翻。AI 固定 Qwen-MT-Flash，仅由按钮显式调用；保留固定全局快捷键，无需选择查词/翻译模式。两个翻译接口已有用户真实验证。
+用户要求原生 macOS 自用翻译 app：体积小、低内存、启动快；菜单栏图标点击后在图标下方打开窗口。统一“翻译”入口对英文短词、短语优先查 ECDICT 离线词库，未收录时继续阿里云机器翻译；中文和明显句子直接机翻。AI 固定 Qwen-MT-Flash，仅由按钮显式调用；全局快捷键可在设置修改，无需选择查词/翻译模式。两个翻译接口已有用户真实验证。
 
 ## 已确认事实
 - 用户已在本机完成阿里云机器翻译与 Qwen-MT-Flash 的双向真实验证：四次均 HTTP 200，耗时依次为 0.453、0.310、1.910、0.215 秒；样例“你好，世界！”/“Hello, world!”方向及语义符合预期。凭据未向助手提供。
@@ -57,9 +57,10 @@
 依赖步骤 1 通过。在 `Package.swift` 增加 `Dandan` executable product/target，依赖 `TranslationCore`。
 
 - 新增 `Sources/Dandan/AppMain.swift`（`@main` 入口）与 `AppDelegate.swift`。生命周期由 `NSApplication`/`NSApplicationDelegate` 管理；这一步启动只创建并强引用一个 `NSStatusItem`，步骤 4 再接入热键。启动不打开窗口、不读钥匙串、不初始化网络 session、不请求接口。创建系统 App/Quit 与 Edit 菜单，确保纯代码 AppKit 中的 ⌘X/C/V/A/Z 和 ⌘Q 正常工作。
-- 状态栏按钮使用原图蛋形的单色模板图像，镂空保留弯眼和笑嘴，可访问性名称“蛋蛋翻译”；资源不可用时显示文字“译”。图标和词库通过 `AppResources` 从签名 App 的 `Contents/Resources/Dandan_Dandan.bundle` 加载，SwiftPM 运行时使用其资源包。左击切换弹窗；热键只打开/聚焦，工具提示包含 `⌃⌥⌘T`。
+- 状态栏按钮使用原图蛋形的单色模板图像，镂空保留弯眼和笑嘴，可访问性名称“蛋蛋翻译”；资源不可用时显示文字“译”。图标和词库通过 `AppResources` 从签名 App 的 `Contents/Resources/Dandan_Dandan.bundle` 加载，SwiftPM 运行时使用其资源包。左击切换弹窗；热键只打开/聚焦，工具提示显示当前快捷键及注册状态。
 - 首次打开才创建一个 `NSPopover` 和 `TranslationViewController`，之后复用。`behavior = .transient`，`animates = false`，内容宽度 420pt、高度下限 480pt，随译文区内容按需增高；设置页固定使用 480pt 基准高度，返回翻译页恢复结果所需高度。以 `statusItem.button.bounds` 和 button 为 anchor 调用 `show(relativeTo:of:preferredEdge: .minY)`，不自行按主屏幕坐标摆放。激活 app，让输入框成为 first responder 并全选已有原文；从设置返回翻译页同样全选。空闲时 Esc 或点击外部关闭弹窗；请求期间 Esc 取消，设置页 Esc 返回翻译。不支持拖出为独立窗口。
 - `TranslationViewController.swift` 使用 `NSStackView`/Auto Layout、系统字体和颜色；`GlassStyle.swift` 提供原生 `NSVisualEffectView` 背景和适配浅／深色的圆角卡片。自上而下为蛋形品牌图标、标题及右上角设置，纯文本输入卡片，翻译和 AI 按钮，状态与取消入口，主结果和按需出现的 AI 结果卡片，快捷键提示及退出。结果按来源标明 ECDICT 或阿里云，分别提供完整结果复制；词库故障时显示显式“使用机器翻译”入口。主要 identifier 保持 `sourceText`、`primaryTranslate`、`qwenTranslate`、`primaryResult`、`qwenResult`、`machineOnly`、`settings`、`quit`，新增 `cancelTranslation`、`copyPrimaryResult`、`copyQwenResult`。输入光标由系统文本编辑器绘制。
+- 原生配色从 `zhongguo-traditional-colors/assets/data/images.js` 取值：浅色以月白、象牙白和青黛为主，深色以墨黑、暗蓝和清水蓝为主；完整角色映射见 README“传统色配色”。背景与卡片采用实色，保持文字对比度；输入焦点和滚动行为继续使用 AppKit。设置页移除居中的“设置”标题，保留品牌、返回和分类。
 - 两个译文区各自按内容确定高度，最大 240pt，超限才滚动；使用顶部原点的文档容器，新结果始终从顶部显示，保留服务返回的段落与空行。修改原文清空结果后恢复占位行高度，弹窗缩回 480pt 下限。
 - 翻译方向由 app 层自动判定：原文（去除首尾空白后）含任一 CJK 字符（`\u{4E00}`–`\u{9FFF}` 及扩展区）→ 目标英文，否则 → 目标中文；界面上以状态标签展示当前判定方向。不写 `UserDefaults`，没有可记忆的语言设置。输入和译文只在进程内保留，不存磁盘；不自动读取剪贴板。普通 Enter 插入换行，主按钮绑定 ⌘↩，输入法组合期间不截获候选确认；AI 无全局或输入快捷键。
 - 正常关闭弹窗保留当前原文、方向、结果。由系统负责 anchor 随菜单栏和屏幕移动。用户选择始终贴菜单栏图标：Apple 明确 positioning view 不可见时 show 不生效，此时先显露菜单栏图标再使用快捷键，保持单一弹窗。
@@ -70,20 +71,20 @@
 
 - 新增 `Sources/Dandan/CredentialStore.swift`，定义 `APICredentials: Codable, Sendable`（`alibabaAccessKeyID`、`alibabaAccessKeySecret`、`qwenAPIKey`，均 String）及 `actor CredentialStore`，方法为 `func load() throws -> APICredentials?`、`func save(_ credentials: APICredentials) throws`。使用 Security 的 generic password；service 固定 `local.dandan.translator`，account 固定 `api-credentials`，单条 JSON 数据原子更新三字段，禁用同步到 iCloud。
 - `load` 的 `errSecItemNotFound` 返回 nil；其余 OSStatus 显示钥匙串错误，不伪装为没配置。save 先 `SecItemUpdate`，仅遇 `errSecItemNotFound` 才 `SecItemAdd`，所有其他状态均抛错。使用系统默认本机钥匙串访问控制，不配置“允许所有应用”、不硬编码密钥；重打包后出现钥匙串授权弹窗按系统提示处理。
-- `CredentialsViewController.swift` 在同一弹窗内按机器翻译／AI 分段显示隐藏凭据字段，提供保存、移除当前服务及返回翻译。保存只更改选中服务，另一服务保持不变，成功后留在设置；机器翻译要求 ID 和 Secret 都非空，AI 要求 Key 非空。移除只清空选中服务。保存失败保留输入；切换服务或返回翻译放弃未保存草稿。首次弹窗异步加载钥匙串，没有凭据也允许本地查词；加载失败时打开设置说明错误，仍可返回查词。保存期间锁定字段、分段、返回和操作按钮；加载期间禁止提交，查词本身不要求凭据。
+- `SettingsViewController.swift` 提供“快捷键 / 翻译服务”一级分类及唯一返回翻译入口。`CredentialsViewController.swift` 作为服务页嵌入，两张卡片上下排列、同时显示，不再分段切换服务；超出420×480弹窗时滚动。每项独立保存、卡内确认移除。机器翻译要求 ID 和 Secret 均非空，AI 要求 Key 非空；保存只更改当前服务，成功只清空当前输入，另一服务配置及草稿不变。已有密钥不回填字段；失败保留输入，草稿仅在进程内保留。首次异步加载钥匙串，加载失败禁止写入并提供重新读取，仍可返回查词。保存期间锁定服务字段和写操作按钮以避免整份凭据并发覆盖，隐藏页面不取消写入。
 - `translatePrimary(_:)` 是主按钮及 ⌘↩ 唯一入口。英文候选不超过 48 字符、4 个空格分隔词，只含英文字母、数字、空格、撇号、连字符及 `+/#`，且含英文字母；查询 ECDICT 命中则展示完整释义，未收录或释义为空才继续机翻。中文、内部换行或句子标点直接机翻。词库读取故障只提示并提供显式 `translateMachineOnly(_:)`，不当成未收录；没有自动重试。Qwen 的 `translateWithQwen(_:)` 始终发送原文，不使用词典或机翻结果，不要求主入口先成功。
 - `LocalDictionary` 在后台线程通过系统 SQLite 执行参数化只读查询，数据库缺失/损坏/架构不兼容返回不可用。匹配大小写和撇号归一化后的精确词头，转换释义中的字面换行；`exchange` 的 `0:` 原形最多额外查一次，不猜测词根、不递归。生成器固定上游提交、校验哈希，并同步输出来源和许可证；运行时不下载或更新词库。
 - 一份 `Task<Void, Never>?` 管理查词及后续机翻，创建 Task 前锁定，查询期间禁用编辑、设置和请求按钮。仅在联网前校验相应凭据；查词不依赖凭据。请求期间提供取消按钮及 Esc 取消；取消后不发布结果、不继续机翻、不自动重试，不能保证已发出的请求尚未在服务端计费。外部点击仅隐藏弹窗，退出时取消请求。主结果与 AI 结果相互独立，失败保留原有内容及来源；修改原文清除两区内容、错误及恢复入口。
 - 无输入、缺凭据、机翻请求失败、打开窗口、修改文本、保存设置、热键打开都不得自动进入 Qwen 方法。调用路由在 controller 内完成；词库使用独立只读查询实现，不建立查询历史。
 
-### 4. 固定全局快捷键，不引入键盘监听权限
+### 4. 可修改的全局快捷键，不引入键盘监听权限
 
 该步与步骤 3 独立，都依赖步骤 2。
 
-- 新增 `Sources/Dandan/GlobalHotKey.swift`；用 `import Carbon`、`InstallEventHandler(GetApplicationEventTarget(), …)` 监听 `kEventClassKeyboard/kEventHotKeyPressed`，注册 `RegisterEventHotKey(UInt32(kVK_ANSI_T), UInt32(controlKey | optionKey | cmdKey), …)`。固定组合为 **Control + Option + Command + T（⌃⌥⌘T）**，HotKey ID 的 signature 为 `0x44414E44`、id 为 1；读取事件 ID 后再派发到 AppDelegate 的打开/聚焦方法。
+- `HotKeyShortcut.swift` 表示物理键码及 Carbon 修饰键；默认 **⌃⌥⌘T**，设置可录制字母、数字、空格、方向键、F1–F20，至少包含 ⌃/⌥/⌘ 之一，可附加 ⇧。`GlobalHotKey.swift` 通过 `InstallEventHandler` 接收 Carbon 全局事件，使用递增 ID 过滤旧注册事件。新组合注册成功后才注销旧组合，保存 `globalHotKeyShortcut` 到本机 UserDefaults；失败保留旧配置与注册。损坏或非法偏好使用默认组合，不覆盖原数据。
 - 注册选项使用 `kEventHotKeyExclusive`：SDK 明确默认是非独占，多应用可能一起触发，不能用默认 0 假装解决冲突。所有注册、注销和 AppKit 调用在主线程；C 回调转到主 actor，不能依赖未声明的 actor 隔离。
-- 不用 event tap、全局 NSEvent 键盘监听或轮询，因此产品不主动申请辅助功能/输入监控权限。注册失败保存 OSStatus，并在弹窗显示“快捷键 ⌃⌥⌘T 注册失败（错误码 …），请使用菜单栏图标”；不抢占、不静默换另一组合、不提供自定义。退出注销 hotkey 与 event handler。
-- 此组合避开常见单/双修饰键组合，但无法保证与用户安装的所有第三方软件不冲突；实测本机结果才是依据。
+- 录制只使用当前设置窗口的本地 NSEvent monitor，不使用 event tap、全局键盘监听或轮询，不申请辅助功能/输入监控权限。Esc 取消录制，恢复默认也遵循相同注册事务。测试只在收到已注册的 Carbon 事件时成功；8 秒未收到时提示未按下或可能被拦截，不断言冲突。离开页面或关闭弹窗取消录制与测试。
+- 系统明确报告 `eventHotKeyExistsErr` 时提示“已被占用”；其他失败展示错误码。主窗口底部快捷键提示可点击进入修改，菜单栏入口始终可用。每次打开只刷新已有注册状态，不注销重注册探测。无法保证识别系统保留键和第三方键盘拦截，不显示“无冲突”保证；退出注销 hotkey 与 event handler。
 
 ### 5. 生成可直接自用的原生 app 包
 
@@ -151,6 +152,6 @@
 
 - 用户确认的产品选择：中英互译、方向按原文自动判定（不提供语言选择控件）、手动阿里云机器翻译、Qwen 中国内地、两服务结果并存显示；AI 模型固定为 `qwen-mt-flash`。任一接口验证失败都停在最小验证阶段，排除具体原因后才重新执行同一探针，不换模型绕过门槛。
 - 两个接口的真实可用性已经用户本机验证；助手不读取或要求用户发送真实凭据。正式 app 由用户自行在设置页录入，保存到本机钥匙串；自动化验收使用隔离 session 和测试凭据，不覆盖用户已有钥匙串项。
-- 首版按本机 Apple Silicon、自用、无付费签名证书执行；固定快捷键为 ⌃⌥⌘T。用户若需要 Intel 包、其他翻译目标或不同固定组合，先修改这项规格再实施，不顺带加入自定义功能。
+- 目标为本机 Apple Silicon、自用、本机证书签名；默认快捷键 ⌃⌥⌘T，用户已确认可在设置修改。Intel 包、其他翻译目标及对外发布不在当前范围。
 - 用户已确认始终锚定菜单栏图标：图标实际不可见且系统无法定位时，先显露菜单栏再用快捷键；不主动改系统菜单栏设置，不增加替代浮窗。
 

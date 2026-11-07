@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>蛋蛋翻译 · 设置与快捷键原型</title>
+<link rel="icon" href="egg-icon.png">
+<link rel="stylesheet" href="settings-prototype.css">
+<script src="settings-prototype.js" defer></script>
+</head>
+<body>
+<!-- 延续已确认的玻璃工作台；420 × 480 弹窗内分区导航。此页仅演示设置流程，不访问系统快捷键或钥匙串。 -->
+<main class="stage">
+<aside class="review">
+<div class="eyebrow">蛋蛋翻译 / 交互原型</div>
+<h1>设置，更顺手。</h1>
+<p class="intro">快捷键独立管理，翻译服务按需配置。<br>异常留在快捷键旁，不打断翻译。</p>
+<div class="review-group"><label for="scenario">模拟当前快捷键状态</label><select id="scenario"><option value="ok">已注册</option><option value="conflict">已确认被占用</option><option value="error">注册失败（非占用）</option></select><button id="preview-main">查看主窗口提示 →</button></div>
+<div class="review-group"><label for="registration">模拟下一次保存结果</label><select id="registration"><option value="ok">注册成功</option><option value="conflict">快捷键被占用</option><option value="error">其他注册失败</option></select></div>
+<p class="prototype-note">这些控制项不进入正式 App。<br>快捷键与凭据仅模拟，刷新即重置。<br>请勿输入真实密钥。</p>
+<a class="previous" href="Dandan Interactive.html">查看原有界面参考 ↗</a>
+</aside>
+<section class="app" aria-label="蛋蛋翻译原型" data-screen-label="设置重构">
+<header class="brand"><span><img src="egg-icon.png" alt=""><strong>蛋蛋翻译</strong></span><span class="version">玻璃工作台</span></header>
+<div id="settings" class="screen">
+<div class="page-heading"><button id="back" class="link">‹ 返回翻译</button><h2>设置</h2><span class="heading-spacer"></span></div>
+<nav class="tabs" aria-label="设置分类"><button id="tab-hotkey" aria-pressed="true">快捷键</button><button id="tab-services" aria-pressed="false">翻译服务</button></nav>
+<div class="scroll">
+<section id="hotkey-pane">
+<div class="section-label">全局快捷键</div>
+<div class="card hotkey-card">
+<div class="row"><div><h3>唤起蛋蛋翻译</h3><p>在其他应用中也能打开翻译窗口</p></div><span class="key-icon" aria-hidden="true">⌘</span></div>
+<button id="recorder" aria-label="录制快捷键"><span id="key-label">⌃ ⌥ ⌘ T</span><small id="record-caption">点击修改快捷键</small></button>
+<div id="key-status" class="feedback" role="status"></div>
+<div id="record-actions" class="row" hidden><button id="cancel-record">取消</button><button id="save-hotkey" class="primary" disabled>保存快捷键</button></div>
+<div id="normal-actions" class="row"><button id="test-hotkey">测试快捷键</button><button id="restore" class="link">恢复默认</button></div>
+</div>
+<div id="test-box" class="notice" hidden><strong id="test-title"></strong><p id="test-message"></p><button id="end-test" class="link">取消测试</button></div>
+<p class="help">设置成功不代表没有拦截。如果按键无法唤起窗口，可从菜单栏打开这里重新设置。</p>
+<details><summary>哪些冲突可以检测？</summary><p>系统明确报告占用时显示冲突。其他应用的键盘监听、系统保留按键可能无法识别。不会通过注销当前快捷键来反复检查。</p></details>
+</section>
+<section id="services-pane" hidden>
+<form id="machine-form" class="card service-form" autocomplete="off" aria-label="机器翻译配置">
+<div class="row"><h3>机器翻译</h3><span id="machine-state" class="config-state">已配置</span></div>
+<p class="service-description">阿里云 · TranslateGeneral</p>
+<label>AccessKey ID<input id="access-id" type="password" autocomplete="off" placeholder="输入演示 AccessKey ID"></label>
+<label>AccessKey Secret<input id="machine-secret" type="password" autocomplete="off" placeholder="仅输入演示内容"></label>
+<div class="row"><button type="submit" class="primary">模拟保存</button><button id="machine-remove" type="button" class="danger link">移除配置</button></div>
+<p id="machine-message" class="feedback" role="status"></p>
+<div id="machine-confirm" class="notice" hidden><p>移除后，机器翻译需重新配置才能使用。</p><div class="row"><button id="machine-cancel" type="button">取消</button><button id="machine-confirm-remove" type="button" class="danger">确认移除</button></div></div>
+</form>
+<form id="ai-form" class="card service-form" autocomplete="off" aria-label="AI 翻译配置">
+<div class="row"><h3>AI 翻译</h3><span id="ai-state" class="config-state">未配置</span></div>
+<p class="service-description">百炼 · Qwen-MT-Flash · 北京</p>
+<label>API Key<input id="ai-secret" type="password" autocomplete="off" placeholder="仅输入演示内容"></label>
+<div class="row"><button type="submit" class="primary">模拟保存</button><button id="ai-remove" type="button" class="danger link">移除配置</button></div>
+<p id="ai-message" class="feedback" role="status"></p>
+<div id="ai-confirm" class="notice" hidden><p>移除后，AI 翻译需重新配置才能使用。</p><div class="row"><button id="ai-cancel" type="button">取消</button><button id="ai-confirm-remove" type="button" class="danger">确认移除</button></div></div>
+</form>
+<p class="help">原型不保存密钥，也不验证服务连接。请勿输入真实凭据。</p>
+<p class="privacy">正式 App 的凭据仅保存在本机钥匙串。AI 仅在点击后调用。</p>
+<details><summary>ECDICT 离线词典 · 随 App 提供</summary><p>英文短词、短语优先查询本地词典，未收录时继续机器翻译。</p></details>
+</section>
+</div>
+<footer class="settings-footer">仅本页演示 · 不修改系统设置</footer>
+</div>
+<div id="translation" class="screen" hidden>
+<div class="source">temporary</div>
+<div class="translation-toolbar"><strong>英文 → 中文</strong><button id="open-settings" class="link">设置</button></div>
+<div class="card result"><span class="badge">离线词典</span><h2>temporary</h2><p class="phonetic">/ˈtempərəri/</p><p>adj. 暂时的；临时的</p><div class="example">a temporary solution<br><span>一个临时的解决办法</span></div></div>
+<div class="main-bottom"><span>英文短词优先查词典</span><button id="main-hotkey" class="shortcut-link"></button></div>
+</div>
+</section>
+</main>
+</body>
+</html>

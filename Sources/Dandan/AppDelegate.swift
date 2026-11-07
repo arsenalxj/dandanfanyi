@@ -2,14 +2,14 @@ import AppKit
 import TranslationCore
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var hotKey: GlobalHotKey?
-    private var hotKeyWarning: String?
     private var popover: NSPopover?
     private var pages: PopoverPages?
     private var translator: TranslationViewController?
-    private var settings: CredentialsViewController?
+    private var settings: SettingsViewController?
+    private var credentialEditor: CredentialsViewController?
     private var credentialStore: CredentialStore?
     private let client: TranslationClient?
     private var credentials: APICredentials?
@@ -37,22 +37,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             button.setAccessibilityLabel("蛋蛋翻译")
             button.setAccessibilityIdentifier("dandanStatusItem")
-            button.toolTip = "蛋蛋翻译 · ⌃⌥⌘T"
+            button.toolTip = "蛋蛋翻译"
             button.target = self
             button.action = #selector(togglePopover)
         }
         statusItem = item
-        let key = GlobalHotKey { [weak self] in self?.showPopover() }
-        let result = key.register()
-        if result != noErr {
-            hotKeyWarning = "快捷键 ⌃⌥⌘T 注册失败（错误码 \(result)），请使用菜单栏图标。"
+        let key = GlobalHotKey { [weak self] in
+            guard let self else { return }
+            if self.settings?.handleRegisteredShortcut() != true { self.showPopover() }
         }
+        _ = key.register()
         hotKey = key
+        refreshShortcutStatus()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         translator?.cancelTranslation()
-        settings?.cancelSave()
+        settings?.stopInteractions()
+        credentialEditor?.cancelSave()
         loadTask?.cancel()
         hotKey?.unregister()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
@@ -67,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem?.button, button.window != nil else { return }
         if popover == nil { createPopover() }
         guard let popover else { return }
+        refreshShortcutStatus()
         NSApplication.shared.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         if pages?.current === settings { settings?.focusFirstField() }
@@ -76,10 +79,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func closePopover() { popover?.performClose(nil) }
 
+    func popoverDidClose(_ notification: Notification) { settings?.stopInteractions() }
+
+    private func refreshShortcutStatus() {
+        guard let hotKey else { return }
+        statusItem?.button?.toolTip = "蛋蛋翻译 · \(hotKey.shortcut.displayName) · \(hotKey.statusDescription)"
+        translator?.updateShortcut(hotKey.shortcut.displayName, warning: hotKey.isRegistered ? nil : hotKey.statusDescription)
+    }
+
     private func createPopover() {
         let translator = TranslationViewController(client: client ?? TranslationClient())
-        translator.hotKeyWarning = hotKeyWarning
         translator.onSettings = { [weak self] in self?.showSettings() }
+        translator.onShortcutSettings = { [weak self] in
+            self?.showSettings()
+            self?.settings?.showShortcut()
+        }
         translator.onQuit = { NSApplication.shared.terminate(nil) }
         translator.onClose = { [weak self] in self?.closePopover() }
         // 弹窗高度下限保持 480，译文超出时按需长高，避免输入清空结果时窗口抖动。
@@ -91,10 +105,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.translator = translator
         let store = credentialStore ?? CredentialStore()
         credentialStore = store
-        let settings = CredentialsViewController(store: store)
+        let editor = CredentialsViewController(store: store)
+        credentialEditor = editor
+        guard let hotKey else { return }
+        let settings = SettingsViewController(hotKey: hotKey, credentialsController: editor)
         settings.onBack = { [weak self] in self?.showTranslation() }
-        settings.onRetryLoad = { [weak self] in self?.loadCredentials() }
-        settings.onSaved = { [weak self] value in
+        settings.onShortcutChanged = { [weak self] in self?.refreshShortcutStatus() }
+        editor.onRetryLoad = { [weak self] in self?.loadCredentials() }
+        editor.onSaved = { [weak self] value in
             guard let self else { return }
             self.credentials = value
             self.translator?.updateCredentials(value)
@@ -105,16 +123,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.pages = pages
         let popover = NSPopover()
         popover.behavior = .transient
+        popover.delegate = self
         popover.animates = false
         popover.contentSize = NSSize(width: 420, height: 480)
         popover.contentViewController = pages
         self.popover = popover
+        refreshShortcutStatus()
     }
 
     private func loadCredentials() {
         guard loadTask == nil, let store = credentialStore else { return }
         translator?.setCredentialsLoading(true)
-        settings?.setLoading()
+        credentialEditor?.setLoading()
         loadTask = Task { [weak self] in
             do {
                 let value = try await store.load() ?? APICredentials()
@@ -122,26 +142,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.loadTask = nil
                 self.credentials = value
                 self.translator?.updateCredentials(value)
-                self.settings?.updateCredentials(value)
+                self.credentialEditor?.updateCredentials(value)
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.loadTask = nil
                 self.translator?.setCredentialsLoading(false)
-                self.settings?.showLoadError(error.localizedDescription)
+                self.credentialEditor?.showLoadError(error.localizedDescription)
                 self.showSettings()
+                self.settings?.showServices()
             }
         }
     }
 
     private func showSettings() {
         guard let settings else { return }
-        if let credentials { settings.updateCredentials(credentials) }
+        if let credentials { credentialEditor?.updateCredentials(credentials) }
         pages?.display(settings)
         applyPopoverSize(480)
         settings.focusFirstField()
     }
 
     private func showTranslation() {
+        settings?.stopInteractions()
         guard let translator else { return }
         pages?.display(translator)
         applyPopoverSize(translationHeight)

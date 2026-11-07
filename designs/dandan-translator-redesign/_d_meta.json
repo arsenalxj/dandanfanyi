@@ -18,8 +18,22 @@
           "subtitle": "独立交互版：原生速查、玻璃工作台、速查命令台；仅本地演示样例"
         }
       ]
+    },
+    "蛋蛋翻译设置与快捷键": {
+      "versions": [
+        {
+          "path": "Dandan Settings.html",
+          "createdAt": "2026-11-07T06:56:30.132Z",
+          "status": "needs-review",
+          "subtitle": "机器翻译与AI凭据表单同页上下排列，无服务切换层，各自保存和移除；仅模拟",
+          "viewport": {
+            "width": 420,
+            "height": 480
+          }
+        }
+      ]
     }
   },
   "createdAt": "2026-11-07T05:58:56.819Z",
-  "updatedAt": "2026-11-07T05:58:56.883Z"
+  "updatedAt": "2026-11-07T07:04:17.849Z"
 }

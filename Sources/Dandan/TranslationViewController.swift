@@ -22,11 +22,13 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     var onSettings: (() -> Void)?
     var onQuit: (() -> Void)?
     var onClose: (() -> Void)?
-    var hotKeyWarning: String? {
-        didSet {
-            hotKeyWarningLabel.stringValue = hotKeyWarning ?? ""
-            hotKeyWarningLabel.isHidden = hotKeyWarning == nil || hotKeyWarning?.isEmpty == true
-        }
+    var onShortcutSettings: (() -> Void)?
+
+    func updateShortcut(_ name: String, warning: String?) {
+        shortcutButton.title = "\(name)\(warning == nil ? " 打开" : " · 不可用，点击查看")"
+        if warning?.contains("占用") == true { shortcutButton.title = "\(name) · 已被占用，点击修改" }
+        shortcutButton.contentTintColor = warning == nil ? AppColors.secondaryText : AppColors.warning
+        shortcutButton.toolTip = warning ?? "修改全局快捷键"
     }
 
     let sourceTextView: NSTextView = TranslationTextView(placeholder: "输入中文或英文，自动识别互译")
@@ -67,7 +69,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     private let quitButton = NSButton(title: "退出", target: nil, action: nil)
     private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
     private let statusLabel = NSTextField(labelWithString: "")
-    private let hotKeyWarningLabel = NSTextField(wrappingLabelWithString: "")
+    private let shortcutButton = NSButton(title: "快捷键", target: nil, action: nil)
 
     init(client: TranslationClient = TranslationClient(), credentials: APICredentials = APICredentials(),
          credentialsReady: Bool = false,
@@ -110,7 +112,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         icon.setAccessibilityElement(false)
         icon.widthAnchor.constraint(equalToConstant: 26).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        let title = label("蛋蛋翻译", size: 13, color: .labelColor)
+        let title = label("蛋蛋翻译", size: 13, color: AppColors.text)
         title.font = .systemFont(ofSize: 13, weight: .semibold)
         configure(settingsButton, identifier: "settings", action: #selector(showSettings(_:)))
         let header = row([icon, title, NSView(), settingsButton])
@@ -136,8 +138,8 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         stack.setCustomSpacing(10, after: sourceCard)
 
         configure(primaryButton, identifier: "primaryTranslate", action: #selector(translatePrimary(_:)))
-        GlassStyle.button(primaryButton, primary: true)
         primaryButton.title = "翻译  ⌘↩"
+        GlassStyle.button(primaryButton, primary: true)
         primaryButton.toolTip = "英文短词优先查 ECDICT 离线词库，未收录时机翻；中文和句子直接机翻 · ⌘↩"
         configure(qwenButton, identifier: "qwenTranslate", action: #selector(translateWithQwen(_:)))
         GlassStyle.button(qwenButton)
@@ -147,7 +149,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         append(actions, to: stack)
         actions.heightAnchor.constraint(equalToConstant: 30).isActive = true
         statusLabel.font = .systemFont(ofSize: 11)
-        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.textColor = AppColors.secondaryText
         configure(cancelButton, identifier: "cancelTranslation", action: #selector(cancelRequest(_:)))
         let statusRow = row([statusLabel, NSView(), cancelButton])
         append(statusRow, to: stack)
@@ -160,14 +162,6 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         append(dictionaryRecoveryRow, to: stack)
         stack.setCustomSpacing(6, after: dictionaryRecoveryRow)
 
-        hotKeyWarningLabel.font = .systemFont(ofSize: 11)
-        hotKeyWarningLabel.textColor = .systemRed
-        hotKeyWarningLabel.maximumNumberOfLines = 0
-        hotKeyWarningLabel.lineBreakMode = .byWordWrapping
-        hotKeyWarningLabel.isHidden = hotKeyWarning == nil || hotKeyWarning?.isEmpty == true
-        hotKeyWarningLabel.stringValue = hotKeyWarning ?? ""
-        append(hotKeyWarningLabel, to: stack)
-        stack.setCustomSpacing(6, after: hotKeyWarningLabel)
 
         let results = NSStackView()
         results.orientation = .vertical
@@ -199,10 +193,20 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
 
         configure(quitButton, identifier: "quit", action: #selector(quit(_:)))
         quitButton.font = .systemFont(ofSize: 12)
-        let footer = row([label("⌃⌥⌘T 打开 · Enter 换行", size: 10, color: .secondaryLabelColor), NSView(), quitButton])
+        shortcutButton.target = self
+        shortcutButton.action = #selector(openShortcutSettings)
+        shortcutButton.isBordered = false
+        shortcutButton.font = .systemFont(ofSize: 10)
+        shortcutButton.setAccessibilityIdentifier("shortcutHint")
+        let footer = row([shortcutButton, label("Enter 换行", size: 10, color: AppColors.secondaryText), NSView(), quitButton])
         append(footer, to: stack)
         footer.heightAnchor.constraint(equalToConstant: 28).isActive = true
         refreshControls()
+    }
+
+    @objc private func openShortcutSettings(_ sender: Any?) {
+        guard !isBusy, !credentialsLoading else { return }
+        onShortcutSettings?()
     }
 
     func updateCredentials(_ credentials: APICredentials) {
@@ -381,6 +385,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
             }
         }
         settingsButton.isEnabled = !isBusy && !credentialsLoading
+        shortcutButton.isEnabled = !isBusy && !credentialsLoading
         cancelButton.isHidden = !isBusy
         cancelButton.isEnabled = isBusy && requestTask?.isCancelled != true
         let direction = translationTarget(for: sourceTextView.string) == .english ? "中文 → 英文" : "英文 → 中文"
@@ -404,7 +409,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     private func configure(_ button: NSButton, identifier: String, action: Selector) {
         button.isBordered = false
         button.font = .systemFont(ofSize: 13)
-        button.contentTintColor = .secondaryLabelColor
+        button.contentTintColor = AppColors.secondaryText
         button.target = self
         button.action = action
         button.setAccessibilityIdentifier(identifier)
@@ -438,7 +443,7 @@ private final class TranslationTextView: NSTextView {
                               width: bounds.width - textContainerOrigin.x, height: bounds.height)
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 (placeholder as NSString).draw(in: rect, withAttributes: [
-                    .font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.secondaryLabelColor
+                    .font: NSFont.systemFont(ofSize: 14), .foregroundColor: AppColors.secondaryText
                 ])
             }
         }
@@ -498,7 +503,7 @@ private final class TranslationResultPane: NSView {
     var onContentHeightChange: (() -> Void)?
 
     init(source: String, placeholder: String, identifier: String) {
-        sourceLabel = label(source, size: 11, color: .secondaryLabelColor)
+        sourceLabel = label(source, size: 11, color: AppColors.secondaryText)
         textView = TranslationTextView(placeholder: placeholder)
         scroll = scrollView(document: document)
         super.init(frame: .zero)
@@ -508,7 +513,7 @@ private final class TranslationResultPane: NSView {
         textView.isVerticallyResizable = false
         textView.translatesAutoresizingMaskIntoConstraints = false
         errorLabel.font = .systemFont(ofSize: 12)
-        errorLabel.textColor = .systemRed
+        errorLabel.textColor = AppColors.error
         errorLabel.maximumNumberOfLines = 0
         errorLabel.lineBreakMode = .byWordWrapping
         errorLabel.isSelectable = true
@@ -527,7 +532,7 @@ private final class TranslationResultPane: NSView {
         badge.setContentHuggingPriority(.required, for: .horizontal)
         copyButton.isBordered = false
         copyButton.font = .systemFont(ofSize: 11)
-        copyButton.contentTintColor = .secondaryLabelColor
+        copyButton.contentTintColor = AppColors.secondaryText
         copyButton.target = self
         copyButton.action = #selector(copyResult(_:))
         copyButton.isEnabled = false
@@ -570,7 +575,7 @@ private final class TranslationResultPane: NSView {
         textView.setAccessibilityLabel(source)
         let offline = source.hasPrefix("词典")
         badge.stringValue = offline ? "离线" : source.hasPrefix("机器") ? "机翻" : source.contains("Qwen") ? "AI" : "译文"
-        badge.textColor = offline ? .systemGreen : .controlAccentColor
+        badge.textColor = offline ? AppColors.success : AppColors.accent
         copyButton.setAccessibilityLabel(source + "复制")
     }
 
@@ -631,8 +636,9 @@ private func configureTextView(_ textView: NSTextView, editable: Bool) {
     textView.allowsUndo = editable
     textView.drawsBackground = false
     textView.font = .systemFont(ofSize: 14)
-    textView.textColor = .labelColor
-    textView.insertionPointColor = .controlAccentColor
+    textView.textColor = AppColors.text
+    textView.insertionPointColor = AppColors.accent
+    textView.selectedTextAttributes = [.backgroundColor: AppColors.accent, .foregroundColor: AppColors.onAccent]
     textView.textContainerInset = NSSize(width: 0, height: 4)
     textView.isHorizontallyResizable = false
     textView.textContainer?.widthTracksTextView = true
