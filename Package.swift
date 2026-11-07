@@ -11,7 +11,11 @@ let package = Package(
     targets: [
         .target(name: "TranslationCore"),
         .executableTarget(name: "TranslationProbe", dependencies: ["TranslationCore"]),
-        .executableTarget(name: "Dandan", dependencies: ["TranslationCore"]),
+        .executableTarget(
+            name: "Dandan",
+            dependencies: ["TranslationCore"],
+            resources: [.process("StatusIcon.tiff"), .process("Resources")]
+        ),
         .testTarget(name: "TranslationCoreTests", dependencies: ["TranslationCore"]),
         .testTarget(name: "DandanTests", dependencies: ["Dandan", "TranslationCore"])
     ]

@@ -31,11 +31,11 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
 
     let sourceTextView: NSTextView = TranslationTextView(placeholder: "输入中文或英文，自动识别互译")
     private(set) var requestTask: Task<Void, Never>?
-    var alibabaResultText: String { alibabaPane.textView.string }
+    var primaryResultText: String { primaryPane.textView.string }
     var qwenResultText: String { qwenPane.textView.string }
-    var alibabaErrorText: String { alibabaPane.errorLabel.stringValue }
+    var primaryErrorText: String { primaryPane.errorLabel.stringValue }
     var qwenErrorText: String { qwenPane.errorLabel.stringValue }
-    var alibabaSourceText: String { alibabaPane.sourceLabel.stringValue }
+    var primarySourceText: String { primaryPane.sourceLabel.stringValue }
     var qwenSourceText: String { qwenPane.sourceLabel.stringValue }
     var settingsEnabled: Bool { settingsButton.isEnabled }
     var statusText: String { statusLabel.stringValue }
@@ -45,6 +45,9 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     }
 
     private let client: TranslationClient
+    private let dictionaryLookup: @Sendable (String) async -> DictionaryLookupResult
+    private var isLookingUp = false
+    private var dictionaryUnavailable = false
     private var credentials: APICredentials
     private var credentialsReady: Bool
     private var credentialsLoading = false
@@ -54,19 +57,25 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     var onPreferredHeightChange: ((CGFloat) -> Void)?
     private var resultsStack: NSStackView!
     private var qwenSeparator: NSBox!
-    private let alibabaPane = TranslationResultPane(source: "阿里云机器翻译", placeholder: "机器翻译结果", identifier: "alibabaResult")
+    private let primaryPane = TranslationResultPane(source: "翻译结果", placeholder: "短词查释义，长句看译文", identifier: "primaryResult")
     private let qwenPane = TranslationResultPane(source: "Qwen-MT-Flash", placeholder: "AI 翻译结果 · 仅点击调用", identifier: "qwenResult")
-    private let alibabaButton = NSButton(title: "机器翻译", target: nil, action: nil)
+    private let primaryButton = NSButton(title: "翻译", target: nil, action: nil)
     private let qwenButton = NSButton(title: "AI 翻译", target: nil, action: nil)
+    private let machineOnlyButton = NSButton(title: "使用机器翻译", target: nil, action: nil)
+    private var dictionaryRecoveryRow: NSStackView!
     private let settingsButton = NSButton(title: "设置", target: nil, action: nil)
     private let quitButton = NSButton(title: "退出", target: nil, action: nil)
+    private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
     private let statusLabel = NSTextField(labelWithString: "")
     private let hotKeyWarningLabel = NSTextField(wrappingLabelWithString: "")
 
-    init(client: TranslationClient = TranslationClient(), credentials: APICredentials = APICredentials(), credentialsReady: Bool = false) {
+    init(client: TranslationClient = TranslationClient(), credentials: APICredentials = APICredentials(),
+         credentialsReady: Bool = false,
+         dictionaryLookup: @escaping @Sendable (String) async -> DictionaryLookupResult = LocalDictionary.lookup) {
         self.client = client
         self.credentials = credentials
         self.credentialsReady = credentialsReady
+        self.dictionaryLookup = dictionaryLookup
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -75,7 +84,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     }
 
     override func loadView() {
-        view = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 480))
+        view = GlassStyle.background()
         preferredContentSize = NSSize(width: 420, height: 480)
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -84,53 +93,72 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
             stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10)
         ])
 
-        let title = label("蛋蛋翻译", size: 12, color: .secondaryLabelColor)
-        title.font = .systemFont(ofSize: 12, weight: .medium)
+        let icon = NSImageView()
+        if let url = AppResources.bundle?.url(forResource: "BrandIcon", withExtension: "png") {
+            icon.image = NSImage(contentsOf: url)
+        }
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.wantsLayer = true
+        icon.layer?.cornerRadius = 6
+        icon.layer?.masksToBounds = true
+        icon.setAccessibilityElement(false)
+        icon.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        let title = label("蛋蛋翻译", size: 13, color: .labelColor)
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
         configure(settingsButton, identifier: "settings", action: #selector(showSettings(_:)))
-        let header = row([title, NSView(), settingsButton])
+        let header = row([icon, title, NSView(), settingsButton])
         append(header, to: stack)
-        header.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        stack.setCustomSpacing(8, after: header)
+        header.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        stack.setCustomSpacing(10, after: header)
 
         configureTextView(sourceTextView, editable: true)
         sourceTextView.delegate = self
         sourceTextView.setAccessibilityIdentifier("sourceText")
         sourceTextView.setAccessibilityLabel("原文")
-        sourceTextView.minSize = NSSize(width: 0, height: 92)
+        sourceTextView.minSize = NSSize(width: 0, height: 76)
         sourceTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         sourceTextView.isVerticallyResizable = true
         sourceTextView.autoresizingMask = [.width]
         let source = sourceTextView as! TranslationTextView
-        source.onCommandReturn = { [weak self] in self?.translateWithAlibaba(nil) }
-        source.onClose = { [weak self] in self?.onClose?() }
+        source.onCommandReturn = { [weak self] in self?.translatePrimary(nil) }
+        source.onClose = { [weak self] in self?.escape() }
         let sourceScroll = scrollView(document: sourceTextView)
-        append(sourceScroll, to: stack)
-        sourceScroll.heightAnchor.constraint(equalToConstant: 92).isActive = true
-        let inputSeparator = separator()
-        append(inputSeparator, to: stack)
-        stack.setCustomSpacing(10, after: inputSeparator)
+        let sourceCard = GlassStyle.card(containing: sourceScroll, inset: 10)
+        append(sourceCard, to: stack)
+        sourceCard.heightAnchor.constraint(equalToConstant: 96).isActive = true
+        stack.setCustomSpacing(10, after: sourceCard)
 
-        configure(alibabaButton, identifier: "alibabaTranslate", action: #selector(translateWithAlibaba(_:)))
-        alibabaButton.font = .systemFont(ofSize: 13, weight: .semibold)
-        alibabaButton.contentTintColor = .controlAccentColor
-        alibabaButton.toolTip = "阿里云机器翻译 · ⌘↩"
+        configure(primaryButton, identifier: "primaryTranslate", action: #selector(translatePrimary(_:)))
+        GlassStyle.button(primaryButton, primary: true)
+        primaryButton.title = "翻译  ⌘↩"
+        primaryButton.toolTip = "英文短词优先查 ECDICT 离线词库，未收录时机翻；中文和句子直接机翻 · ⌘↩"
         configure(qwenButton, identifier: "qwenTranslate", action: #selector(translateWithQwen(_:)))
+        GlassStyle.button(qwenButton)
         qwenButton.toolTip = "Qwen-MT-Flash · 仅点击调用"
-        let actions = row([alibabaButton, label("⌘↩", size: 11, color: .tertiaryLabelColor), qwenButton, NSView()])
-        actions.spacing = 10
+        let actions = row([primaryButton, qwenButton, NSView()])
+        actions.spacing = 8
         append(actions, to: stack)
-        actions.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        actions.heightAnchor.constraint(equalToConstant: 30).isActive = true
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = .secondaryLabelColor
-        append(statusLabel, to: stack)
-        statusLabel.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        stack.setCustomSpacing(6, after: statusLabel)
+        configure(cancelButton, identifier: "cancelTranslation", action: #selector(cancelRequest(_:)))
+        let statusRow = row([statusLabel, NSView(), cancelButton])
+        append(statusRow, to: stack)
+        statusRow.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        stack.setCustomSpacing(6, after: statusRow)
+
+        configure(machineOnlyButton, identifier: "machineOnly", action: #selector(translateMachineOnly(_:)))
+        dictionaryRecoveryRow = row([machineOnlyButton, NSView()])
+        dictionaryRecoveryRow.isHidden = true
+        append(dictionaryRecoveryRow, to: stack)
+        stack.setCustomSpacing(6, after: dictionaryRecoveryRow)
 
         hotKeyWarningLabel.font = .systemFont(ofSize: 11)
         hotKeyWarningLabel.textColor = .systemRed
@@ -145,7 +173,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         results.orientation = .vertical
         results.alignment = .leading
         results.spacing = 8
-        append(alibabaPane, to: results)
+        append(primaryPane, to: results)
         qwenSeparator = separator()
         append(qwenSeparator, to: results)
         append(qwenPane, to: results)
@@ -156,22 +184,22 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         results.setContentHuggingPriority(.defaultLow, for: .vertical)
         results.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         resultsStack = results
-        append(results, to: stack)
-        stack.setCustomSpacing(8, after: results)
-        for pane in [alibabaPane, qwenPane] {
-            pane.textView.onClose = { [weak self] in self?.onClose?() }
+        let resultsCard = GlassStyle.card(containing: results)
+        append(resultsCard, to: stack)
+        stack.setCustomSpacing(8, after: resultsCard)
+        for pane in [primaryPane, qwenPane] {
+            pane.textView.onClose = { [weak self] in self?.escape() }
         }
-        alibabaPane.onContentHeightChange = { [weak self] in self?.updatePreferredHeight() }
+        primaryPane.onContentHeightChange = { [weak self] in self?.updatePreferredHeight() }
         qwenPane.onContentHeightChange = { [weak self] in
             self?.refreshQwenVisibility()
             self?.updatePreferredHeight()
         }
         refreshQwenVisibility()
 
-        append(separator(), to: stack)
         configure(quitButton, identifier: "quit", action: #selector(quit(_:)))
         quitButton.font = .systemFont(ofSize: 12)
-        let footer = row([label("⌃⌥⌘T 打开", size: 11, color: .tertiaryLabelColor), NSView(), quitButton])
+        let footer = row([label("⌃⌥⌘T 打开 · Enter 换行", size: 10, color: .secondaryLabelColor), NSView(), quitButton])
         append(footer, to: stack)
         footer.heightAnchor.constraint(equalToConstant: 28).isActive = true
         refreshControls()
@@ -197,7 +225,15 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
 
     func cancelTranslation() {
         requestTask?.cancel()
+        if isViewLoaded { refreshControls() }
     }
+
+    private func escape() {
+        if isBusy { cancelTranslation() }
+        else { onClose?() }
+    }
+
+    @objc private func cancelRequest(_ sender: Any?) { cancelTranslation() }
 
     /// AI 结果区只在本次原文下有译文或错误时出现，未调用 AI 时不占空间。
     private func refreshQwenVisibility() {
@@ -220,23 +256,31 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
 
     func sourceTextDidChange() {
         guard !isBusy else { return }
-        alibabaPane.clear()
+        primaryPane.clear()
+        primaryPane.setSource("翻译结果")
+        dictionaryUnavailable = false
         qwenPane.clear()
         sourceTextView.needsDisplay = true
         refreshControls()
     }
 
     override func cancelOperation(_ sender: Any?) {
-        onClose?()
+        escape()
     }
 
-    @objc func translateWithAlibaba(_ sender: Any?) {
-        translate(using: .alibaba)
+    @objc func translatePrimary(_ sender: Any?) {
+        translate(using: .alibaba, lookupFirst: true)
     }
 
     @objc func translateWithQwen(_ sender: Any?) {
         translate(using: .qwen)
     }
+
+    @objc func translateMachineOnly(_ sender: Any?) {
+        guard dictionaryUnavailable else { return }
+        translate(using: .alibaba)
+    }
+
 
     @objc private func showSettings(_ sender: Any?) {
         guard !isBusy, !credentialsLoading else { return }
@@ -247,37 +291,63 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         onQuit?()
     }
 
-    private func translate(using service: Service) {
+    private func translate(using service: Service, lookupFirst: Bool = false) {
         _ = view
-        guard !isBusy, credentialsReady, !credentialsLoading else { return }
-        let pane = service == .alibaba ? alibabaPane : qwenPane
+        guard !isBusy, !credentialsLoading else { return }
+        let pane = service == .alibaba ? primaryPane : qwenPane
         let text = sourceTextView.string
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else {
             pane.setError("请输入需要翻译的原文")
             return
         }
-        let requiredCredentials = service == .alibaba
-            ? [credentials.alibabaAccessKeyID, credentials.alibabaAccessKeySecret] : [credentials.qwenAPIKey]
-        guard requiredCredentials.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
-            pane.setError("缺少本服务凭据，请在设置中配置后再翻译")
-            return
-        }
+        let shouldLookup = lookupFirst && LocalDictionary.isCandidate(text)
         let target = translationTarget(for: text)
         let credentials = credentials
-        // 在创建 Task 前锁定，阻止同一轮事件中的重复付费提交。
+        // 在创建 Task 前锁定，词典查询和后续机翻共享同一次提交。
         isBusy = true
+        isLookingUp = shouldLookup
         activeService = service
         pane.setError(nil)
         refreshControls()
-        requestTask = Task { [weak self, client] in
+        requestTask = Task { [weak self, client, dictionaryLookup] in
             guard let self else { return }
             defer {
                 self.isBusy = false
+                self.isLookingUp = false
                 self.activeService = nil
                 self.requestTask = nil
                 self.refreshControls()
             }
             do {
+                try Task.checkCancellation()
+                if shouldLookup {
+                    let lookup = await dictionaryLookup(term)
+                    try Task.checkCancellation()
+                    self.isLookingUp = false
+                    switch lookup {
+                    case .definition(let definition):
+                        self.dictionaryUnavailable = false
+                        pane.setSource("词典释义 · ECDICT 离线词库")
+                        pane.setResult(definition)
+                        return
+                    case .notFound:
+                        self.dictionaryUnavailable = false
+                        self.refreshControls()
+                    case .unavailable:
+                        self.dictionaryUnavailable = true
+                        if pane.textView.string.isEmpty { pane.setSource("ECDICT 词库不可用") }
+                        pane.setError("离线词库缺失或无法读取，请重新打包或安装蛋蛋翻译。也可以点击“使用机器翻译”。")
+                        return
+                    }
+                }
+                let requiredCredentials = service == .alibaba
+                    ? [credentials.alibabaAccessKeyID, credentials.alibabaAccessKeySecret] : [credentials.qwenAPIKey]
+                guard self.credentialsReady,
+                      requiredCredentials.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                    pane.setError("缺少本服务凭据，请在设置中配置后再翻译")
+                    return
+                }
                 let result: TranslationResult
                 switch service {
                 case .alibaba:
@@ -287,6 +357,10 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
                     result = try await client.translateWithQwen(text, to: target, apiKey: credentials.qwenAPIKey)
                 }
                 try Task.checkCancellation()
+                if service == .alibaba {
+                    self.dictionaryUnavailable = false
+                    pane.setSource("机器翻译 · 阿里云")
+                }
                 pane.setResult(result.text)
             } catch {
                 if !Task.isCancelled { pane.setError(error.localizedDescription) }
@@ -296,19 +370,33 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
 
     private func refreshControls() {
         sourceTextView.isEditable = !isBusy
-        alibabaButton.isEnabled = !isBusy && credentialsReady && !credentialsLoading
-        qwenButton.isEnabled = alibabaButton.isEnabled
+        primaryButton.isEnabled = !isBusy && !credentialsLoading
+        qwenButton.isEnabled = !isBusy && credentialsReady && !credentialsLoading
+        machineOnlyButton.isEnabled = !isBusy && credentialsReady && !credentialsLoading
+        if let dictionaryRecoveryRow {
+            let hidden = !dictionaryUnavailable
+            if dictionaryRecoveryRow.isHidden != hidden {
+                dictionaryRecoveryRow.isHidden = hidden
+                updatePreferredHeight()
+            }
+        }
         settingsButton.isEnabled = !isBusy && !credentialsLoading
+        cancelButton.isHidden = !isBusy
+        cancelButton.isEnabled = isBusy && requestTask?.isCancelled != true
         let direction = translationTarget(for: sourceTextView.string) == .english ? "中文 → 英文" : "英文 → 中文"
         let state: String
-        if let activeService {
+        if isBusy, requestTask?.isCancelled == true {
+            state = "正在取消…"
+        } else if isLookingUp {
+            state = "查询 ECDICT 离线词库中…"
+        } else if let activeService {
             state = activeService == .alibaba ? "阿里云机器翻译中…" : "AI 翻译中…"
         } else if credentialsLoading {
             state = "正在读取凭据…"
         } else if !credentialsReady {
-            state = "凭据未就绪，请打开设置"
+            state = "本地查词无需凭据；联网翻译请配置"
         } else {
-            state = "按原文自动判定"
+            state = LocalDictionary.isCandidate(sourceTextView.string) ? "优先离线查词 · 未收录时机翻" : "按原文自动判定"
         }
         statusLabel.stringValue = "\(direction) · \(state)"
     }
@@ -348,9 +436,11 @@ private final class TranslationTextView: NSTextView {
         if string.isEmpty {
             let rect = NSRect(x: textContainerOrigin.x, y: textContainerOrigin.y,
                               width: bounds.width - textContainerOrigin.x, height: bounds.height)
-            (placeholder as NSString).draw(in: rect, withAttributes: [
-                .font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.tertiaryLabelColor
-            ])
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                (placeholder as NSString).draw(in: rect, withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.secondaryLabelColor
+                ])
+            }
         }
     }
 
@@ -398,6 +488,8 @@ private final class TranslationResultPane: NSView {
     let sourceLabel: NSTextField
     let errorLabel = NSTextField(wrappingLabelWithString: "")
     let textView: TranslationTextView
+    private let badge = NSTextField(labelWithString: "")
+    private let copyButton = NSButton(title: "复制", target: nil, action: nil)
     private let scroll: NSScrollView
     private let document = FlippedStackView()
     private var textHeight: NSLayoutConstraint!
@@ -406,7 +498,7 @@ private final class TranslationResultPane: NSView {
     var onContentHeightChange: (() -> Void)?
 
     init(source: String, placeholder: String, identifier: String) {
-        sourceLabel = label(source, size: 10, color: .tertiaryLabelColor)
+        sourceLabel = label(source, size: 11, color: .secondaryLabelColor)
         textView = TranslationTextView(placeholder: placeholder)
         scroll = scrollView(document: document)
         super.init(frame: .zero)
@@ -431,15 +523,27 @@ private final class TranslationResultPane: NSView {
         textHeight.isActive = true
         scrollHeight = scroll.heightAnchor.constraint(equalToConstant: 24)
         scrollHeight.isActive = true
-        sourceLabel.translatesAutoresizingMaskIntoConstraints = false
+        badge.font = .systemFont(ofSize: 10, weight: .medium)
+        badge.setContentHuggingPriority(.required, for: .horizontal)
+        copyButton.isBordered = false
+        copyButton.font = .systemFont(ofSize: 11)
+        copyButton.contentTintColor = .secondaryLabelColor
+        copyButton.target = self
+        copyButton.action = #selector(copyResult(_:))
+        copyButton.isEnabled = false
+        copyButton.setAccessibilityIdentifier(identifier == "primaryResult" ? "copyPrimaryResult" : "copyQwenResult")
+        copyButton.setAccessibilityLabel(source + "复制")
+        let header = row([badge, sourceLabel, NSView(), copyButton])
+        header.translatesAutoresizingMaskIntoConstraints = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(sourceLabel)
+        addSubview(header)
         addSubview(scroll)
         NSLayoutConstraint.activate([
-            sourceLabel.topAnchor.constraint(equalTo: topAnchor),
-            sourceLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            sourceLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: sourceLabel.bottomAnchor, constant: 4),
+            header.topAnchor.constraint(equalTo: topAnchor),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor),
+            header.heightAnchor.constraint(equalToConstant: 24),
+            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -447,6 +551,7 @@ private final class TranslationResultPane: NSView {
             document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
             document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
         ])
+        setSource(source)
     }
 
     required init?(coder: NSCoder) {
@@ -460,9 +565,20 @@ private final class TranslationResultPane: NSView {
         if width > 0, width != layoutWidth { updateTextHeight(width: width, notify: false) }
     }
 
+    func setSource(_ source: String) {
+        sourceLabel.stringValue = source
+        textView.setAccessibilityLabel(source)
+        let offline = source.hasPrefix("词典")
+        badge.stringValue = offline ? "离线" : source.hasPrefix("机器") ? "机翻" : source.contains("Qwen") ? "AI" : "译文"
+        badge.textColor = offline ? .systemGreen : .controlAccentColor
+        copyButton.setAccessibilityLabel(source + "复制")
+    }
+
     func setResult(_ text: String) {
         textView.string = text
         textView.needsDisplay = true
+        copyButton.isEnabled = !text.isEmpty
+        copyButton.title = "复制"
         setError(nil)
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
@@ -477,7 +593,19 @@ private final class TranslationResultPane: NSView {
     func clear() {
         textView.string = ""
         textView.needsDisplay = true
+        copyButton.isEnabled = false
+        copyButton.title = "复制"
         setError(nil)
+    }
+
+    @objc private func copyResult(_ sender: Any?) {
+        guard !textView.string.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(textView.string, forType: .string) {
+            copyButton.title = "已复制"
+        } else {
+            setError("无法写入剪贴板，请选中译文手动复制。")
+        }
     }
 
     private func updateTextHeight(width: CGFloat, notify: Bool) {
@@ -504,7 +632,7 @@ private func configureTextView(_ textView: NSTextView, editable: Bool) {
     textView.drawsBackground = false
     textView.font = .systemFont(ofSize: 14)
     textView.textColor = .labelColor
-    textView.insertionPointColor = .labelColor
+    textView.insertionPointColor = .controlAccentColor
     textView.textContainerInset = NSSize(width: 0, height: 4)
     textView.isHorizontallyResizable = false
     textView.textContainer?.widthTracksTextView = true

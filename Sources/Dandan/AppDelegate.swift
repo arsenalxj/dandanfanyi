@@ -27,7 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         createMenus()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            if let image = NSImage(systemSymbolName: "character.bubble", accessibilityDescription: "蛋蛋翻译") {
+            if let url = AppResources.bundle?.url(forResource: "StatusIcon", withExtension: "tiff"),
+               let image = NSImage(contentsOf: url) {
+                image.size = NSSize(width: 18, height: 18)
                 image.isTemplate = true
                 button.image = image
             } else {
@@ -91,13 +93,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         credentialStore = store
         let settings = CredentialsViewController(store: store)
         settings.onBack = { [weak self] in self?.showTranslation() }
-        settings.onClose = { [weak self] in self?.closePopover() }
         settings.onRetryLoad = { [weak self] in self?.loadCredentials() }
         settings.onSaved = { [weak self] value in
             guard let self else { return }
             self.credentials = value
             self.translator?.updateCredentials(value)
-            self.showTranslation()
         }
         self.settings = settings
         let pages = PopoverPages()
@@ -123,7 +123,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.credentials = value
                 self.translator?.updateCredentials(value)
                 self.settings?.updateCredentials(value)
-                if value.isEmpty { self.showSettings() }
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.loadTask = nil

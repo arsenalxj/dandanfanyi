@@ -7,9 +7,11 @@
     <key>CFBundleIdentifier</key>
     <string>local.dandan.translator</string>
     <key>CFBundleName</key>
-    <string>Dandan</string>
+    <string>蛋蛋翻译</string>
     <key>CFBundleDisplayName</key>
     <string>蛋蛋翻译</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

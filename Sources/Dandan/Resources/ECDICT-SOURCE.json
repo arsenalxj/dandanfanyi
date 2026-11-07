@@ -1,0 +1,38 @@
+{
+  "repository": "https://github.com/skywind3000/ECDICT",
+  "commit": "39cfb9672c0906b63569e0453c2e6abfb9ab182a",
+  "commit_api_url": "https://api.github.com/repos/skywind3000/ECDICT/commits/39cfb9672c0906b63569e0453c2e6abfb9ab182a",
+  "tree_api_url": "https://api.github.com/repos/skywind3000/ECDICT/git/trees/503a5cb0f00e55282212343d7b863f52033ee14d",
+  "provenance_url": "https://raw.githubusercontent.com/skywind3000/ECDICT/39cfb9672c0906b63569e0453c2e6abfb9ab182a/README.md",
+  "sources": {
+    "ecdict.csv": {
+      "url": "https://raw.githubusercontent.com/skywind3000/ECDICT/39cfb9672c0906b63569e0453c2e6abfb9ab182a/ecdict.csv",
+      "bytes": 66009548,
+      "git_blob_sha1": "0e527e22e0e0d22f012b0ed251a8dddd5891773b",
+      "sha256": "d1ecbdf9ee2b920afb6f430ca6b6bb9f559588cf0dff86e04bd255f9390843cc"
+    },
+    "LICENSE": {
+      "url": "https://raw.githubusercontent.com/skywind3000/ECDICT/39cfb9672c0906b63569e0453c2e6abfb9ab182a/LICENSE",
+      "bytes": 1063,
+      "git_blob_sha1": "594da8a1009c6a9b96d0fe8d1689aa192cf187fe",
+      "sha256": "f8552dd246f61a4e064569eae6194a01c6b3d63b03bf27c6ca863593c549ed0f"
+    }
+  },
+  "schema_version": 1,
+  "columns": [
+    "word",
+    "phonetic",
+    "translation",
+    "exchange"
+  ],
+  "source_rows": 770611,
+  "duplicate_rows": 0,
+  "chinese_replacements": 0,
+  "entry_count": 770611,
+  "normalization": "word.strip().lower()，弯撇号 U+2019 转为 ASCII 撇号",
+  "duplicate_policy": "按固定 CSV 顺序优先含汉字的 translation；同优先级保留首条完整记录",
+  "translation_policy": "完整保留，字面量 \\n 留给客户端转换为换行",
+  "upstream_license": "MIT",
+  "license_risk": "上游仓库以 MIT License 发布，但 README 说明数据混合来自 EDictAZ、考试词汇表、爬取资料、cdict、网友贡献等；仓库许可证不等于已逐条核实所有原始来源的授权。本项目未完成逐项授权审计；对外分发或商业使用前应另行核验相关权利。",
+  "data_quality": "使用基础版 ecdict.csv（非 stardict.7z 增强版）。数据可能包含错误、过时释义、专名、敏感或不当表达及缺失中文释义；不是权威审校词典。保留全部词头和所选记录的完整 phonetic、translation、exchange，不按词频筛选，不截断释义。"
+}

@@ -28,7 +28,7 @@ final class ResultLayoutTests: XCTestCase, @unchecked Sendable {
         let controller = TranslationViewController(
             client: TranslationClient(session: session),
             credentials: APICredentials(alibabaAccessKeyID: "id", alibabaAccessKeySecret: "secret", qwenAPIKey: "key"),
-            credentialsReady: true)
+            credentialsReady: true, dictionaryLookup: { _ in .notFound })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 480),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = controller.view
@@ -50,10 +50,10 @@ final class ResultLayoutTests: XCTestCase, @unchecked Sendable {
     @MainActor
     private func translate(on fixture: LayoutFixture, ai: Bool) async {
         if ai { fixture.controller.translateWithQwen(nil) }
-        else { fixture.controller.translateWithAlibaba(nil) }
+        else { fixture.controller.translatePrimary(nil) }
         await fixture.controller.requestTask?.value
-        XCTAssertEqual(ai ? fixture.controller.qwenErrorText : fixture.controller.alibabaErrorText, "")
-        XCTAssertEqual(ai ? fixture.controller.qwenResultText : fixture.controller.alibabaResultText,
+        XCTAssertEqual(ai ? fixture.controller.qwenErrorText : fixture.controller.primaryErrorText, "")
+        XCTAssertEqual(ai ? fixture.controller.qwenResultText : fixture.controller.primaryResultText,
                        ai ? fixture.state.aiTranslated : fixture.state.machineTranslated)
         fixture.controller.view.layoutSubtreeIfNeeded()
     }
@@ -94,7 +94,7 @@ final class ResultLayoutTests: XCTestCase, @unchecked Sendable {
         fixture.state.aiTranslated = paragraph
 
         let aiPane = try resultPane("qwenResult", in: fixture.controller)
-        let machinePane = try resultPane("alibabaResult", in: fixture.controller)
+        let machinePane = try resultPane("primaryResult", in: fixture.controller)
         let results = try XCTUnwrap(machinePane.superview as? NSStackView)
         XCTAssertTrue(aiPane.isHidden)
         XCTAssertTrue(results.arrangedSubviews.filter { $0 is NSBox }.allSatisfy(\.isHidden))
@@ -134,7 +134,7 @@ final class ResultLayoutTests: XCTestCase, @unchecked Sendable {
         XCTAssertGreaterThan(fixture.window.contentView!.frame.height, 480)
 
         let aiPane = try resultPane("qwenResult", in: fixture.controller)
-        for pane in [try resultPane("alibabaResult", in: fixture.controller), aiPane] {
+        for pane in [try resultPane("primaryResult", in: fixture.controller), aiPane] {
             let scroll = try scrollView(of: pane)
             let document = try XCTUnwrap(scroll.documentView)
             XCTAssertEqual(scroll.frame.height, 240, accuracy: 0.5)
@@ -145,18 +145,18 @@ final class ResultLayoutTests: XCTestCase, @unchecked Sendable {
         }
         await translate(on: fixture, ai: false)
         await translate(on: fixture, ai: true)
-        for pane in [try resultPane("alibabaResult", in: fixture.controller), aiPane] {
+        for pane in [try resultPane("primaryResult", in: fixture.controller), aiPane] {
             XCTAssertEqual(try scrollView(of: pane).contentView.bounds.origin.y, 0, accuracy: 0.01)
         }
 
         fixture.controller.sourceTextView.string = "新原文"
         fixture.controller.sourceTextDidChange()
         fixture.controller.view.layoutSubtreeIfNeeded()
-        XCTAssertEqual(fixture.controller.alibabaResultText, "")
+        XCTAssertEqual(fixture.controller.primaryResultText, "")
         XCTAssertEqual(fixture.controller.qwenResultText, "")
         XCTAssertEqual(fixture.window.contentView!.frame.height, 480, accuracy: 0.5)
         XCTAssertTrue(aiPane.isHidden)
-        XCTAssertLessThan(try scrollView(of: resultPane("alibabaResult", in: fixture.controller)).frame.height, 240)
+        XCTAssertLessThan(try scrollView(of: resultPane("primaryResult", in: fixture.controller)).frame.height, 240)
     }
 }
 

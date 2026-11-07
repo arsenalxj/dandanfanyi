@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>蛋蛋翻译 · 三方向交互原型</title>
+<style>
+:root {
+  --canvas-bg: #f4f2ee;
+  --surface: rgba(255, 255, 255, 0.78);
+  --surface-strong: rgba(255, 255, 255, 0.96);
+  --ink: #1d1d1f;
+  --ink-soft: rgba(29, 29, 31, 0.66);
+  --ink-faint: rgba(29, 29, 31, 0.44);
+  --line: rgba(29, 29, 31, 0.09);
+  --accent: #007aff;
+  --green: #248a3d;
+  --red: #d70015;
+  --shadow: 0 28px 80px rgba(32, 24, 12, 0.22), 0 0 0 0.5px rgba(0,0,0,.08);
+  --font: -apple-system, "SF Pro Text", "PingFang SC", "Noto Sans SC", sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--canvas-bg); font-family: var(--font); color: var(--ink); }
+.panel { width: 420px; height: 480px; position: relative; overflow: hidden; border-radius: 16px; box-shadow: var(--shadow); display: flex; flex-direction: column; background: var(--surface-strong); }
+.panel.chrome { border-radius: 12px 12px 16px 16px; box-shadow: 0 18px 55px rgba(0,0,0,.2); }
+.panel-input { margin: 14px 14px 0; min-height: 104px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 12px; background: rgba(255,255,255,.72); color: var(--ink); font-size: 14px; line-height: 1.55; }
+.panel-input strong { color: var(--accent); font-weight: 500; }
+.panel-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 14px 0; }
+.chip-row, .button-row { display: flex; align-items: center; gap: 7px; }
+.chip { height: 26px; display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 0 10px; background: rgba(29,29,31,.055); color: var(--ink-soft); font-size: 12px; font-weight: 500; }
+.chip.primary { background: rgba(0,122,255,.12); color: #0068d9; }
+.chip.selected { background: #1d1d1f; color: white; }
+.chip.red { background: rgba(215,0,21,.09); color: var(--red); }
+.chip.green { background: rgba(36,138,61,.1); color: var(--green); }
+.action { height: 27px; border: 0; border-radius: 7px; padding: 0 10px; background: rgba(29,29,31,.055); color: var(--ink-soft); font-family: inherit; font-size: 12px; font-weight: 500; }
+.action.primary { background: var(--accent); color: white; }
+.action.subtle { background: transparent; color: var(--ink-faint); padding: 0 4px; }
+.action.outline { background: transparent; box-shadow: inset 0 0 0 1px rgba(0,122,255,.34); color: #0068d9; }
+.status { margin: 8px 16px 0; font-size: 11px; color: var(--ink-faint); }
+.result-area { flex: 1; min-height: 0; margin-top: 10px; display: flex; flex-direction: column; }
+.result-separator { height: 1px; margin: 0 14px; background: var(--line); }
+.result { padding: 12px 16px 8px; }
+.result-head { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
+.result-title { font-size: 10px; font-weight: 650; color: var(--ink-faint); text-transform: uppercase; letter-spacing: .03em; }
+.result-body { font-size: 13px; line-height: 1.58; color: var(--ink); }
+.result-body em { font-style: normal; color: var(--ink-soft); }
+.result-body .meta { color: var(--ink-faint); font-size: 12px; }
+.footer { height: 36px; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; color: var(--ink-faint); font-size: 11px; }
+.footer .kbd { font-family: "SF Mono", ui-monospace, monospace; }
+.glass-panel { background: #eef0f3; }
+.glass-bg { position: absolute; inset: 0; background: linear-gradient(165deg, rgba(255,255,255,.97), rgba(240,243,247,.9)); }
+.glass-top { position: relative; height: 26px; display: flex; align-items: center; justify-content: flex-end; padding: 0 14px; font-size: 11px; color: rgba(29,29,31,.4); }
+.glass-toolbar { position: relative; display: flex; justify-content: space-between; align-items: center; margin: 4px 14px 0; padding: 6px 8px; border-radius: 13px; background: rgba(255,255,255,.8); box-shadow: 0 8px 26px rgba(0,0,0,.1), inset 0 0 0 0.5px rgba(255,255,255,.75); }
+.glass-brand { display: flex; align-items: center; gap: 8px; }
+.glass-brand img { width: 22px; height: 22px; border-radius: 6px; }
+.glass-brand-name { font-size: 13px; font-weight: 700; }
+.glass-input { position: relative; margin: 10px 14px 0; height: 108px; border-radius: 14px; padding: 13px 14px; background: rgba(255,255,255,.78); box-shadow: inset 0 0 0 0.5px rgba(0,0,0,.06), 0 16px 40px rgba(0,0,0,.1); font-size: 14px; line-height: 1.58; }
+.floating-actions { position: absolute; right: 24px; top: 140px; display: flex; gap: 7px; z-index: 4; }
+.round-action { width: 34px; height: 34px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 10px 26px rgba(0,0,0,.16), inset 0 0 0 .5px rgba(0,0,0,.08); font-size: 12px; font-weight: 700; }
+.round-action.main { background: var(--accent); color: white; }
+.round-action.side { background: rgba(255,255,255,.94); color: var(--ink-soft); }
+.glass-sheet { position: relative; flex: 1; min-height: 0; margin: 10px 14px 0; border-radius: 15px; background: rgba(255,255,255,.86); box-shadow: 0 20px 46px rgba(0,0,0,.12), inset 0 0 0 0.5px rgba(0,0,0,.04); display: flex; flex-direction: column; overflow: hidden; }
+.glass-sheet .result-area { margin-top: 0; }
+.glass-footer { position: relative; height: 34px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; color: var(--ink-faint); font-size: 11px; }
+.mission { background: #101113; color: #f5f5f7; box-shadow: 0 30px 90px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.06); }
+.mission .top { height: 29px; display: flex; align-items: center; justify-content: space-between; padding: 0 13px; border-bottom: 1px solid rgba(255,255,255,.08); font-size: 12px; font-weight: 650; }
+.mission .close { width: 22px; height: 22px; border-radius: 6px; display: flex; align-items: center; justify-content: center; background: rgba(255,255,255,.07); color: rgba(255,255,255,.62); font-size: 12px; }
+.mission .editor { margin: 11px 12px 0; padding: 12px; border-radius: 10px; background: #191a1d; border: 1px solid rgba(255,255,255,.08); min-height: 102px; font-family: "SF Mono", ui-monospace, monospace; font-size: 13px; line-height: 1.6; }
+.mission .editor .caret { display: inline-block; width: 7px; height: 15px; background: #4da3ff; vertical-align: -2px; margin-left: 1px; }
+.mission .action-strip { margin: 10px 12px 0; display: flex; gap: 8px; align-items: center; }
+.mission .launch { height: 30px; padding: 0 16px; border: 0; border-radius: 8px; background: #f5f5f7; color: #111; font-family: inherit; font-size: 12.5px; font-weight: 750; }
+.mission .hint-key { margin-left: auto; font-family: "SF Mono", ui-monospace, monospace; font-size: 10.5px; color: rgba(255,255,255,.34); }
+.mission .mini { height: 30px; padding: 0 13px; border: 1px solid rgba(255,255,255,.14); border-radius: 8px; background: transparent; color: rgba(255,255,255,.84); font-family: inherit; font-size: 12px; }
+.mission .timeline { flex: 1; margin-top: 11px; display: flex; flex-direction: column; border-top: 1px solid rgba(255,255,255,.08); }
+.mission .feed { padding: 10px 13px 9px; border-bottom: 1px solid rgba(255,255,255,.07); }
+.mission .feed-head { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; }
+.mission .dot { width: 6px; height: 6px; border-radius: 50%; background: #30d158; }
+.mission .dot.blue { background: #0a84ff; }
+.mission .dot.gray { background: rgba(255,255,255,.28); }
+.mission .feed-title { font-size: 10px; font-weight: 750; letter-spacing: .08em; color: rgba(255,255,255,.48); }
+.mission .feed-time { margin-left: auto; font-size: 10px; color: rgba(255,255,255,.30); font-family: "SF Mono", ui-monospace, monospace; }
+.mission .feed-body { font-size: 12.5px; line-height: 1.58; color: rgba(255,255,255,.92); }
+.mission .feed-body .dim { color: rgba(255,255,255,.58); }
+.mission .mission-footer { height: 34px; display: flex; align-items: center; justify-content: space-between; padding: 0 13px; color: rgba(255,255,255,.42); font-size: 10.5px; font-family: "SF Mono", ui-monospace, monospace; }
+.note { width: 390px; padding: 14px; border-radius: 10px; background: rgba(255,255,255,.74); box-shadow: 0 8px 28px rgba(0,0,0,.10), inset 0 0 0 1px rgba(0,0,0,.05); font-size: 12px; line-height: 1.65; color: #4d4438; }
+.note h3 { margin: 0 0 6px; font-size: 13px; color: #2e261d; }
+.note ul { margin: 0; padding-left: 18px; }
+.note li { margin: 3px 0; }
+</style>
+<link rel="stylesheet" href="interactive-v2.css">
+<link rel="icon" href="egg-icon.png">
+</head>
+<body>
+<div id="root"></div>
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+<script type="text/babel" src="design-canvas.jsx"></script>
+<script src="samples-v2.js"></script>
+<script type="text/babel" src="app-v2.jsx"></script>
+</body>
+</html>

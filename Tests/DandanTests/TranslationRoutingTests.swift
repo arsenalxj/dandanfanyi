@@ -6,7 +6,10 @@ import TranslationCore
 
 final class TranslationRoutingTests: XCTestCase, @unchecked Sendable {
     @MainActor
-    private func fixture(credentials: APICredentials = APICredentials(alibabaAccessKeyID: "test-id", alibabaAccessKeySecret: "test-secret", qwenAPIKey: "test-key")) -> (TranslationViewController, URLSession, RoutingState, String) {
+    private func fixture(
+        credentials: APICredentials = APICredentials(alibabaAccessKeyID: "test-id", alibabaAccessKeySecret: "test-secret", qwenAPIKey: "test-key"),
+        dictionaryLookup: @escaping @Sendable (String) async -> DictionaryLookupResult = { _ in .notFound }
+    ) -> (TranslationViewController, URLSession, RoutingState, String) {
         _ = NSApplication.shared
         let id = UUID().uuidString
         let state = RoutingState()
@@ -15,7 +18,8 @@ final class TranslationRoutingTests: XCTestCase, @unchecked Sendable {
         config.protocolClasses = [RoutingProtocol.self]
         config.httpAdditionalHeaders = ["X-Routing-Fixture": id]
         let session = URLSession(configuration: config)
-        let controller = TranslationViewController(client: TranslationClient(session: session), credentials: credentials, credentialsReady: true)
+        let controller = TranslationViewController(client: TranslationClient(session: session), credentials: credentials,
+                                                   credentialsReady: true, dictionaryLookup: dictionaryLookup)
         _ = controller.view
         return (controller, session, state, id)
     }
@@ -44,11 +48,11 @@ final class TranslationRoutingTests: XCTestCase, @unchecked Sendable {
         setSource("Hello again", on: controller)
         XCTAssertEqual(state.requests.count, 0)
         state.failMachine = true
-        controller.translateWithAlibaba(nil)
+        controller.translatePrimary(nil)
         await controller.requestTask?.value
         XCTAssertEqual(state.requests.map(\.service), ["machine"])
-        XCTAssertEqual(controller.alibabaResultText, "")
-        XCTAssertFalse(controller.alibabaErrorText.isEmpty)
+        XCTAssertEqual(controller.primaryResultText, "")
+        XCTAssertFalse(controller.primaryErrorText.isEmpty)
         XCTAssertEqual(controller.qwenResultText, "")
         XCTAssertEqual(controller.qwenErrorText, "")
     }
@@ -59,14 +63,14 @@ final class TranslationRoutingTests: XCTestCase, @unchecked Sendable {
         defer { session.invalidateAndCancel(); RoutingProtocol.registry.remove(id) }
         let source = "C++ & 你好\n50% = 好"
         setSource(source, on: controller)
-        controller.translateWithAlibaba(nil)
+        controller.translatePrimary(nil)
         await controller.requestTask?.value
-        let machine = controller.alibabaResultText
-        XCTAssertEqual(machine, "机器翻译成功", controller.alibabaErrorText)
+        let machine = controller.primaryResultText
+        XCTAssertEqual(machine, "机器翻译成功", controller.primaryErrorText)
         XCTAssertEqual(controller.qwenResultText, "")
         controller.translateWithQwen(nil)
         await controller.requestTask?.value
-        XCTAssertEqual(controller.alibabaResultText, machine)
+        XCTAssertEqual(controller.primaryResultText, machine)
         XCTAssertEqual(controller.qwenResultText, "AI 翻译成功", controller.qwenErrorText)
         let requests = state.requests
         XCTAssertEqual(requests.map(\.service), ["machine", "ai"])
@@ -80,30 +84,30 @@ final class TranslationRoutingTests: XCTestCase, @unchecked Sendable {
         let (controller, session, state, id) = fixture()
         defer { session.invalidateAndCancel(); RoutingProtocol.registry.remove(id) }
         setSource("Hello", on: controller)
-        controller.translateWithAlibaba(nil)
+        controller.translatePrimary(nil)
         await controller.requestTask?.value
         controller.translateWithQwen(nil)
         await controller.requestTask?.value
-        let machine = controller.alibabaResultText
+        let machine = controller.primaryResultText
         let ai = controller.qwenResultText
         state.failAI = true
         controller.translateWithQwen(nil)
         await controller.requestTask?.value
-        XCTAssertEqual(controller.alibabaResultText, machine)
+        XCTAssertEqual(controller.primaryResultText, machine)
         XCTAssertEqual(controller.qwenResultText, ai)
         XCTAssertFalse(controller.qwenErrorText.isEmpty)
-        XCTAssertEqual(controller.alibabaErrorText, "")
+        XCTAssertEqual(controller.primaryErrorText, "")
         state.failMachine = true
-        controller.translateWithAlibaba(nil)
+        controller.translatePrimary(nil)
         await controller.requestTask?.value
-        XCTAssertEqual(controller.alibabaResultText, machine)
+        XCTAssertEqual(controller.primaryResultText, machine)
         XCTAssertEqual(controller.qwenResultText, ai)
-        XCTAssertFalse(controller.alibabaErrorText.isEmpty)
+        XCTAssertFalse(controller.primaryErrorText.isEmpty)
         let count = state.requests.count
         setSource("A new source", on: controller)
-        XCTAssertEqual(controller.alibabaResultText, "")
+        XCTAssertEqual(controller.primaryResultText, "")
         XCTAssertEqual(controller.qwenResultText, "")
-        XCTAssertEqual(controller.alibabaErrorText, "")
+        XCTAssertEqual(controller.primaryErrorText, "")
         XCTAssertEqual(controller.qwenErrorText, "")
         XCTAssertEqual(state.requests.count, count)
     }
@@ -113,21 +117,23 @@ final class TranslationRoutingTests: XCTestCase, @unchecked Sendable {
         let creds = APICredentials(alibabaAccessKeyID: "test-id", alibabaAccessKeySecret: "test-secret")
         let (controller, session, state, id) = fixture(credentials: creds)
         defer { session.invalidateAndCancel(); RoutingProtocol.registry.remove(id) }
-        controller.translateWithAlibaba(nil)
+        controller.translatePrimary(nil)
         controller.translateWithQwen(nil)
         XCTAssertEqual(state.requests.count, 0)
         setSource("Hello", on: controller)
-        controller.translateWithAlibaba(nil)
+        controller.translatePrimary(nil)
         await controller.requestTask?.value
-        XCTAssertEqual(controller.alibabaResultText, "机器翻译成功")
+        XCTAssertEqual(controller.primaryResultText, "机器翻译成功")
         controller.translateWithQwen(nil)
+        await controller.requestTask?.value
         XCTAssertFalse(controller.qwenErrorText.isEmpty)
         XCTAssertEqual(state.requests.map(\.service), ["machine"])
         controller.updateCredentials(APICredentials(qwenAPIKey: "test-key"))
         controller.translateWithQwen(nil)
         await controller.requestTask?.value
         XCTAssertEqual(controller.qwenResultText, "AI 翻译成功")
-        controller.translateWithAlibaba(nil)
+        controller.translatePrimary(nil)
+        await controller.requestTask?.value
         XCTAssertEqual(state.requests.map(\.service), ["machine", "ai"])
     }
 
@@ -143,11 +149,11 @@ final class TranslationRoutingTests: XCTestCase, @unchecked Sendable {
         controller.sourceTextView.unmarkText()
         setSource("Hello", on: controller)
         controller.setCredentialsLoading(true)
-        controller.translateWithAlibaba(nil)
+        controller.translatePrimary(nil)
         XCTAssertNil(controller.requestTask)
         controller.setCredentialsLoading(false)
         _ = controller.sourceTextView.performKeyEquivalent(with: event)
-        controller.translateWithAlibaba(nil)
+        controller.translatePrimary(nil)
         controller.translateWithQwen(nil)
         await controller.requestTask?.value
         XCTAssertEqual(state.requests.map(\.service), ["machine"])
@@ -161,11 +167,128 @@ final class TranslationRoutingTests: XCTestCase, @unchecked Sendable {
         _ = controller.view
         controller.setCredentialsLoading(true)
         XCTAssertFalse(controller.settingsEnabled)
-        XCTAssertTrue(controller.statusText.contains("正在读取凭据"), controller.statusText)
         // 读取失败路径：加载已结束但凭据未就绪，设置入口必须保持可用。
         controller.setCredentialsLoading(false)
         XCTAssertTrue(controller.settingsEnabled)
-        XCTAssertTrue(controller.statusText.contains("凭据未就绪"), controller.statusText)
+    }
+
+    @MainActor
+    func testDictionaryHitNeedsNoCredentialsAndAIIsIndependent() async {
+        let entry = "bank\n名词\n1. 银行\n2. 河岸"
+        let (controller, session, state, id) = fixture(credentials: APICredentials(), dictionaryLookup: { _ in .definition(entry) })
+        defer { session.invalidateAndCancel(); RoutingProtocol.registry.remove(id) }
+        setSource("bank", on: controller)
+        controller.translatePrimary(nil)
+        await controller.requestTask?.value
+        XCTAssertEqual(controller.primaryResultText, entry)
+        XCTAssertEqual(controller.primaryErrorText, "")
+        XCTAssertTrue(state.requests.isEmpty)
+        let source = controller.primarySourceText
+        controller.updateCredentials(APICredentials(qwenAPIKey: "test-key"))
+        controller.translateWithQwen(nil)
+        await controller.requestTask?.value
+        XCTAssertEqual(state.requests.map(\.service), ["ai"])
+        XCTAssertEqual(state.requests.first?.source, "bank")
+        XCTAssertEqual(controller.primaryResultText, entry)
+        XCTAssertEqual(controller.primarySourceText, source)
+        XCTAssertEqual(controller.qwenResultText, "AI 翻译成功")
+        setSource("river", on: controller)
+        XCTAssertEqual(controller.primaryResultText, "")
+        XCTAssertEqual(controller.qwenResultText, "")
+        XCTAssertNotEqual(controller.primarySourceText, source)
+    }
+
+    @MainActor
+    func testDictionaryUnavailableRequiresExplicitMachineActionAndEditingClearsRecovery() async {
+        let (controller, session, state, id) = fixture(dictionaryLookup: { _ in .unavailable })
+        defer { session.invalidateAndCancel(); RoutingProtocol.registry.remove(id) }
+        setSource("temporary", on: controller)
+        controller.translatePrimary(nil)
+        await controller.requestTask?.value
+        XCTAssertTrue(state.requests.isEmpty)
+        XCTAssertEqual(controller.primaryResultText, "")
+        XCTAssertFalse(controller.primaryErrorText.isEmpty)
+        controller.translateMachineOnly(nil)
+        await controller.requestTask?.value
+        XCTAssertEqual(state.requests.map(\.service), ["machine"])
+        XCTAssertEqual(controller.primaryResultText, "机器翻译成功")
+        XCTAssertEqual(controller.primaryErrorText, "")
+        controller.translatePrimary(nil)
+        await controller.requestTask?.value
+        XCTAssertEqual(controller.primaryResultText, "机器翻译成功")
+        setSource("bank", on: controller)
+        controller.translateMachineOnly(nil)
+        await controller.requestTask?.value
+        XCTAssertEqual(state.requests.map(\.service), ["machine"])
+        XCTAssertEqual(controller.primaryErrorText, "")
+    }
+
+    @MainActor
+    func testSentenceBypassesUnavailableDictionaryAndDoesNotCallAI() async {
+        let (controller, session, state, id) = fixture(dictionaryLookup: { _ in
+            XCTFail("句子不应查询词典")
+            return .unavailable
+        })
+        defer { session.invalidateAndCancel(); RoutingProtocol.registry.remove(id) }
+        let sentence = "This is a temporary file."
+        setSource(sentence, on: controller)
+        controller.translatePrimary(nil)
+        await controller.requestTask?.value
+        XCTAssertEqual(state.requests.map(\.service), ["machine"])
+        XCTAssertEqual(state.requests.first?.source, sentence)
+        XCTAssertEqual(controller.primaryResultText, "机器翻译成功")
+    }
+
+    @MainActor
+    func testMissingPhraseFallsThroughOnceAndPreservesOriginalWhitespace() async {
+        let (controller, session, state, id) = fixture(dictionaryLookup: { term in
+            XCTAssertEqual(term, "take off")
+            return .notFound
+        })
+        defer { session.invalidateAndCancel(); RoutingProtocol.registry.remove(id) }
+        let original = "  take off  "
+        setSource(original, on: controller)
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                    windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                                    isARepeat: false, keyCode: 36)!
+        XCTAssertTrue(controller.sourceTextView.performKeyEquivalent(with: event))
+        controller.translatePrimary(nil)
+        controller.translateWithQwen(nil)
+        await controller.requestTask?.value
+        XCTAssertEqual(state.requests.map(\.service), ["machine"])
+        XCTAssertEqual(state.requests.first?.source, original)
+    }
+
+    @MainActor
+    func testCancellationDuringDictionaryLookupDoesNotPublishOrFallThrough() async {
+        let gate = DictionaryLookupGate()
+        let (controller, session, state, id) = fixture(dictionaryLookup: { _ in await gate.lookup() })
+        defer { session.invalidateAndCancel(); RoutingProtocol.registry.remove(id) }
+        setSource("bank", on: controller)
+        controller.translatePrimary(nil)
+        await gate.waitUntilStarted()
+        let task = controller.requestTask
+        controller.cancelTranslation()
+        await gate.finish(.notFound)
+        await task?.value
+        XCTAssertTrue(state.requests.isEmpty)
+        XCTAssertEqual(controller.primaryResultText, "")
+        XCTAssertEqual(controller.primaryErrorText, "")
+        XCTAssertTrue(controller.sourceTextView.isEditable)
+        XCTAssertTrue(controller.settingsEnabled)
+    }
+
+    @MainActor
+    func testDictionaryWorksWhenCredentialLoadingPreviouslyFailed() async {
+        let controller = TranslationViewController(dictionaryLookup: { _ in .definition("临时的；暂时的") })
+        _ = controller.view
+        controller.setCredentialsLoading(true)
+        controller.setCredentialsLoading(false)
+        setSource("temporary", on: controller)
+        controller.translatePrimary(nil)
+        await controller.requestTask?.value
+        XCTAssertEqual(controller.primaryResultText, "临时的；暂时的")
+        XCTAssertEqual(controller.primaryErrorText, "")
     }
 }
 
@@ -260,5 +383,28 @@ final class RoutingProtocol: URLProtocol, @unchecked Sendable {
             if count <= 0 { return data }
             data.append(contentsOf: buffer.prefix(count))
         }
+    }
+}
+
+private actor DictionaryLookupGate {
+    private var continuation: CheckedContinuation<DictionaryLookupResult, Never>?
+    private var started: CheckedContinuation<Void, Never>?
+
+    func lookup() async -> DictionaryLookupResult {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            started?.resume()
+            started = nil
+        }
+    }
+
+    func waitUntilStarted() async {
+        if continuation != nil { return }
+        await withCheckedContinuation { started = $0 }
+    }
+
+    func finish(_ result: DictionaryLookupResult) {
+        continuation?.resume(returning: result)
+        continuation = nil
     }
 }

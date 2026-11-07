@@ -1,0 +1,25 @@
+{
+  "type": "design",
+  "designSystems": [],
+  "primaryDesignSystem": null,
+  "assets": {
+    "蛋蛋翻译三方向": {
+      "versions": [
+        {
+          "path": "Dandan Redesign.html",
+          "createdAt": "2026-11-07T05:58:56.818Z",
+          "status": "needs-review",
+          "subtitle": "原静态视觉稿"
+        },
+        {
+          "path": "Dandan Interactive.html",
+          "createdAt": "2026-11-07T05:58:56.883Z",
+          "status": "needs-review",
+          "subtitle": "独立交互版：原生速查、玻璃工作台、速查命令台；仅本地演示样例"
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-11-07T05:58:56.819Z",
+  "updatedAt": "2026-11-07T05:58:56.883Z"
+}

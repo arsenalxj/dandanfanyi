@@ -1,26 +1,26 @@
 # 轻量 macOS 菜单栏翻译工具
 
 ## Context
-用户要求原生 macOS 自用翻译 app：体积小、低内存、启动快；菜单栏图标点击后在图标下方打开窗口；默认只用阿里云机器翻译，AI 接口固定为 Qwen-MT-Flash，必须由窗口按钮显式调用；固定且不常见的全局快捷键，暂不支持自定义。开发应用界面之前必须先做最小验证，确认两个翻译接口真实可用。
+用户要求原生 macOS 自用翻译 app：体积小、低内存、启动快；菜单栏图标点击后在图标下方打开窗口。统一“翻译”入口对英文短词、短语优先查 ECDICT 离线词库，未收录时继续阿里云机器翻译；中文和明显句子直接机翻。AI 固定 Qwen-MT-Flash，仅由按钮显式调用；保留固定全局快捷键，无需选择查词/翻译模式。两个翻译接口已有用户真实验证。
 
 ## 已确认事实
 - 用户已在本机完成阿里云机器翻译与 Qwen-MT-Flash 的双向真实验证：四次均 HTTP 200，耗时依次为 0.453、0.310、1.910、0.215 秒；样例“你好，世界！”/“Hello, world!”方向及语义符合预期。凭据未向助手提供。
 - 已读取全局开发、界面规范及 ponytail 技能：使用最小原生实现，不引入不必要的依赖；不能把构建成功当成接口或界面验证成功。
-- 用户已选择：中英互译，**界面不提供目标语言选择**——按原文是否含 CJK 字符自动判定方向（含中文 → 译为英文，否则 → 译为中文）；手动按钮或 ⌘↩ 调用阿里云机器翻译，Qwen 使用中国内地地域。**机器翻译与 AI 结果并存显示**，AI 调用/失败不清除已有机器翻译结果。
+- 用户已选择中英互译，无目标语言选择。联网翻译按原文是否含汉字自动判定方向（含中文 → 英文，否则 → 中文）。主按钮/⌘↩ 统一执行查词或机翻；主结果与 AI 结果并存，AI 调用/失败不清除已有主结果。
 - 工具链已确认：Xcode 26.3（17C529）、Swift 6.2.4，编译目标 arm64-apple-macosx26.0；Xcode 路径 `/Applications/Xcode.app/Contents/Developer`。
 - Apple 官方 NSPopover 文档确认：系统维护相对 anchor 的位置，`.transient` 在外部交互时关闭；采用 status item button 为 anchor。来源：https://developer.apple.com/documentation/appkit/nspopover 。
 - 已读阿里云官方 API 参考 https://help.aliyun.com/zh/model-studio/qwen-mt-api ：支持 `qwen-mt-flash`，且写明旧中国内地域名仍可正常使用。
 - 用户已明确选择 AI 模型为 `qwen-mt-flash`；探针和正式 app 均固定此模型，不做模型自动回退。
-- 已按用户确认的极简方向 C、自动中英方向及两服务结果并存实现 AppKit、钥匙串、快捷键和自用打包。验收结果与未验证场景见 [README 的已执行验收](README.md#已执行验收)；真实键盘、多屏和正式 app 的付费调用不以离线测试替代。
+- 已按用户确认的 B「玻璃工作台」实现独立 AppKit 菜单栏工具，保持自动中英方向及两服务结果并存。界面依据 `designs/dandan-translator-redesign/Dandan Interactive.html` 的 B 方向，不包含原型样例切换；验收结果与未验证场景见 [README 的已执行验收](README.md#已执行验收)，真实键盘、多屏和正式 app 的付费调用不以离线测试替代。
 - 阿里云机器翻译采用 [TranslateGeneral 当前 API 元数据](https://api.aliyun.com/meta/v1/products/alimt/versions/2018-10-12/apis/TranslateGeneral/api.json)、[调用 FAQ](https://help.aliyun.com/zh/machine-translation/support/faq-about-api-calls)及 [V3 签名规范](https://help.aliyun.com/en/sdk/product-overview/v3-request-structure-and-signature)：API 版本 `2018-10-12`，杭州 endpoint，UTF-16 长度上限 5000，QPS 50；不使用 2019 ROA 接口。
 - SDK 文件 `/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/Headers/CarbonEvents.h` 的 15390–15522 行已读取：热键默认非独占，`kEventHotKeyExclusive` 可报告冲突，API 非线程安全。
 - [Apple 弹窗定位文档](https://developer.apple.com/documentation/appkit/nspopover/show(relativeTo:of:preferredEdge:)) 明确不可见 anchor 不显示；[LSUIElement](https://developer.apple.com/documentation/bundleresources/information-property-list/lsuielement) 确认隐藏 Dock；[钥匙串示例](https://developer.apple.com/documentation/security/adding-a-password-to-the-keychain)确认通用密码存储及检查 OSStatus 的模式。
-- 首版仅做文本翻译，AI 固定 `qwen-mt-flash`，使用中国内地百炼 API Key；不引入其他模型或多模态接口。
+- 查词使用随包分发的 ECDICT 基础词库，只读 SQLite，保留收录的全部中文释义，并按明确词形记录补充一次原形释义；不保证词库质量或义项完备性。数据来源、固定版本、生成方式及授权限制见 [README](README.md#ecdict-离线词库)。
 - 机器翻译仅使用最小权限 RAM 用户的长期 AccessKey，不使用主账号 AccessKey；首版不添加 STS 凭据管理。依照 [官方授权信息](https://help.aliyun.com/zh/machine-translation/developer-reference/api-alimt-2018-10-12-translategeneral)，策略为 `{"Version":"1","Statement":[{"Effect":"Allow","Action":["alimt:TranslateGeneral"],"Resource":["*"]}]}`；这对 AccessKey ID/Secret 与百炼 API Key 是两套独立凭据，不得混用。
 
 ## Approach
 
-共享客户端、探针、原生应用和离线测试已建立，正式 app 复用同一客户端；步骤 2–5 已实现，自用产物位于 `dist/Dandan.app`。工作目录为 `/Users/arsenalxj/Documents/ai/dandan`。使用 Swift 6、AppKit、Foundation/URLSession、CryptoKit、Security、Carbon；SwiftPM 管理本地工程，零第三方依赖。产物名 `Dandan.app`，显示名“蛋蛋翻译”，bundle ID `local.dandan.translator`；部署目标 macOS 14，首版只打本机 arm64 包，不承诺其他系统版本已测试。
+共享客户端、探针、原生应用和离线测试已建立，正式 app 复用同一客户端；步骤 2–5 已实现，自用产物位于 `dist/蛋蛋翻译.app`，经授权安装到 `/Applications/蛋蛋翻译.app`。工作目录为 `/Users/arsenalxj/Documents/ai/dandan`。使用 Swift 6、AppKit、Foundation/URLSession、CryptoKit、Security、Carbon；SwiftPM 管理本地工程，零第三方运行时代码依赖。应用名称“蛋蛋翻译”，内部可执行文件仍为 `Dandan`，bundle ID `local.dandan.translator`；部署目标 macOS 14，只打本机 arm64 包。
 
 ### 1. 切换并验证最小探针，禁止提前开发应用界面
 
@@ -57,9 +57,9 @@
 依赖步骤 1 通过。在 `Package.swift` 增加 `Dandan` executable product/target，依赖 `TranslationCore`。
 
 - 新增 `Sources/Dandan/AppMain.swift`（`@main` 入口）与 `AppDelegate.swift`。生命周期由 `NSApplication`/`NSApplicationDelegate` 管理；这一步启动只创建并强引用一个 `NSStatusItem`，步骤 4 再接入热键。启动不打开窗口、不读钥匙串、不初始化网络 session、不请求接口。创建系统 App/Quit 与 Edit 菜单，确保纯代码 AppKit 中的 ⌘X/C/V/A/Z 和 ⌘Q 正常工作。
-- 状态栏按钮用 SF Symbol `character.bubble`、template image 和可访问性名称“蛋蛋翻译”；符号不可用时显示文字“译”。左击切换弹窗显示状态；热键只打开/聚焦，不反复切换关闭。工具提示包含 `⌃⌥⌘T`。
-- 首次打开才创建一个 `NSPopover` 和 `TranslationViewController`，之后复用。`behavior = .transient`，`animates = false`，内容宽度 420pt、高度下限 480pt，随译文区内容按需增高；设置页固定使用 480pt 基准高度，返回翻译页恢复结果所需高度。以 `statusItem.button.bounds` 和 button 为 anchor 调用 `show(relativeTo:of:preferredEdge: .minY)`，不自行按主屏幕坐标摆放。激活 app，让输入框成为 first responder 并全选已有原文；从设置返回翻译页同样全选。点击外部或 Esc 关闭，但不退出程序；不支持拖出为独立窗口。
-- 新增 `Sources/Dandan/TranslationViewController.swift`：用 `NSStackView`/Auto Layout、系统字体和系统颜色，视觉风格采用原型定稿的极简方向 C（见 `designs/dandan-translator/`）。自上而下为标题“蛋蛋翻译”及“设置”、可滚动纯文本输入区、“机器翻译”主按钮及“AI 翻译”次按钮、服务/状态标签、两个各自独立的可滚动只读但可选择的译文区（上：阿里云机器翻译；下：Qwen-MT-Flash，未请求时显示占位）、底部快捷键提示及“退出”。AI 按钮 tooltip 明示 `Qwen-MT-Flash · 仅点击调用`。控件 accessibility identifier 固定为 `sourceText`、`alibabaTranslate`、`qwenTranslate`、`alibabaResult`、`qwenResult`、`settings`、`quit`；翻译动作在步骤 3 接入。
+- 状态栏按钮使用原图蛋形的单色模板图像，镂空保留弯眼和笑嘴，可访问性名称“蛋蛋翻译”；资源不可用时显示文字“译”。图标和词库通过 `AppResources` 从签名 App 的 `Contents/Resources/Dandan_Dandan.bundle` 加载，SwiftPM 运行时使用其资源包。左击切换弹窗；热键只打开/聚焦，工具提示包含 `⌃⌥⌘T`。
+- 首次打开才创建一个 `NSPopover` 和 `TranslationViewController`，之后复用。`behavior = .transient`，`animates = false`，内容宽度 420pt、高度下限 480pt，随译文区内容按需增高；设置页固定使用 480pt 基准高度，返回翻译页恢复结果所需高度。以 `statusItem.button.bounds` 和 button 为 anchor 调用 `show(relativeTo:of:preferredEdge: .minY)`，不自行按主屏幕坐标摆放。激活 app，让输入框成为 first responder 并全选已有原文；从设置返回翻译页同样全选。空闲时 Esc 或点击外部关闭弹窗；请求期间 Esc 取消，设置页 Esc 返回翻译。不支持拖出为独立窗口。
+- `TranslationViewController.swift` 使用 `NSStackView`/Auto Layout、系统字体和颜色；`GlassStyle.swift` 提供原生 `NSVisualEffectView` 背景和适配浅／深色的圆角卡片。自上而下为蛋形品牌图标、标题及右上角设置，纯文本输入卡片，翻译和 AI 按钮，状态与取消入口，主结果和按需出现的 AI 结果卡片，快捷键提示及退出。结果按来源标明 ECDICT 或阿里云，分别提供完整结果复制；词库故障时显示显式“使用机器翻译”入口。主要 identifier 保持 `sourceText`、`primaryTranslate`、`qwenTranslate`、`primaryResult`、`qwenResult`、`machineOnly`、`settings`、`quit`，新增 `cancelTranslation`、`copyPrimaryResult`、`copyQwenResult`。输入光标由系统文本编辑器绘制。
 - 两个译文区各自按内容确定高度，最大 240pt，超限才滚动；使用顶部原点的文档容器，新结果始终从顶部显示，保留服务返回的段落与空行。修改原文清空结果后恢复占位行高度，弹窗缩回 480pt 下限。
 - 翻译方向由 app 层自动判定：原文（去除首尾空白后）含任一 CJK 字符（`\u{4E00}`–`\u{9FFF}` 及扩展区）→ 目标英文，否则 → 目标中文；界面上以状态标签展示当前判定方向。不写 `UserDefaults`，没有可记忆的语言设置。输入和译文只在进程内保留，不存磁盘；不自动读取剪贴板。普通 Enter 插入换行，主按钮绑定 ⌘↩，输入法组合期间不截获候选确认；AI 无全局或输入快捷键。
 - 正常关闭弹窗保留当前原文、方向、结果。由系统负责 anchor 随菜单栏和屏幕移动。用户选择始终贴菜单栏图标：Apple 明确 positioning view 不可见时 show 不生效，此时先显露菜单栏图标再使用快捷键，保持单一弹窗。
@@ -70,11 +70,11 @@
 
 - 新增 `Sources/Dandan/CredentialStore.swift`，定义 `APICredentials: Codable, Sendable`（`alibabaAccessKeyID`、`alibabaAccessKeySecret`、`qwenAPIKey`，均 String）及 `actor CredentialStore`，方法为 `func load() throws -> APICredentials?`、`func save(_ credentials: APICredentials) throws`。使用 Security 的 generic password；service 固定 `local.dandan.translator`，account 固定 `api-credentials`，单条 JSON 数据原子更新三字段，禁用同步到 iCloud。
 - `load` 的 `errSecItemNotFound` 返回 nil；其余 OSStatus 显示钥匙串错误，不伪装为没配置。save 先 `SecItemUpdate`，仅遇 `errSecItemNotFound` 才 `SecItemAdd`，所有其他状态均抛错。使用系统默认本机钥匙串访问控制，不配置“允许所有应用”、不硬编码密钥；重打包后出现钥匙串授权弹窗按系统提示处理。
-- 新增 `Sources/Dandan/CredentialsViewController.swift`，在同一个 popover 中切换设置页，不额外常驻窗口。字段为 `NSSecureTextField`“阿里云 AccessKey ID”、`NSSecureTextField`“阿里云 AccessKey Secret”、`NSSecureTextField`“百炼 API Key（北京）”，按钮“保存”“返回”。提示只有点击翻译才向对应服务发送原文。首次显示弹窗后异步加载钥匙串，三字段都为空时展示设置页；保存完成才回翻译页，失败保留输入并提示。允许部分配置，未配置 Qwen 不妨碍阿里云机器翻译使用；将字段清空并保存即清除该字段的旧值。加载前禁止提交。
-- 在 `TranslationViewController` 定义 `@objc func translateWithAlibaba(_ sender: Any?)` 和 `@objc func translateWithQwen(_ sender: Any?)`，两个显式按钮分别绑定；⌘↩ 永远进入阿里云机器翻译方法，不记忆“上一次提供商”。Qwen 使用原文和同一自动判定方向，不使用阿里云机器翻译译文作输入，也不要求先成功调用阿里云机器翻译。
-- 用一份 `Task<Void, Never>?` 管理当前请求；提交前校验原文与对应凭据。发起后暂时禁用原文编辑、设置及两个翻译按钮，显示“阿里云机器翻译中…”或“AI 翻译中…”，避免重复计费和结果错配；不引入排队或请求代数。仍允许 Esc/点击外部隐藏窗口，已由用户发起的这一请求继续到完成或超时，再次打开显示其最新状态。退出 app 时取消任务。
-- 两个服务的结果各占独立译文区，互不覆盖：机器翻译成功只更新机翻译文区，AI 成功只更新 AI 译文区，两者可同时显示；各自的错误也只显示在自己区域的状态/错误位。AI 请求期间和失败后，已有机器翻译结果原样保留，不能把旧结果标成 AI 成功。用户在空闲时修改原文，立即清除两个译文区的旧结果和旧错误，不发请求。错误只提供说明及用户再次点击的手动重试路径。
-- 无输入、缺凭据、阿里云机器翻译请求失败、打开窗口、修改文本、保存设置、热键打开都不得进入 Qwen 方法。核心逻辑可在 controller 内完成，不另建 MVVM/依赖注入框架、数据库或历史系统。
+- `CredentialsViewController.swift` 在同一弹窗内按机器翻译／AI 分段显示隐藏凭据字段，提供保存、移除当前服务及返回翻译。保存只更改选中服务，另一服务保持不变，成功后留在设置；机器翻译要求 ID 和 Secret 都非空，AI 要求 Key 非空。移除只清空选中服务。保存失败保留输入；切换服务或返回翻译放弃未保存草稿。首次弹窗异步加载钥匙串，没有凭据也允许本地查词；加载失败时打开设置说明错误，仍可返回查词。保存期间锁定字段、分段、返回和操作按钮；加载期间禁止提交，查词本身不要求凭据。
+- `translatePrimary(_:)` 是主按钮及 ⌘↩ 唯一入口。英文候选不超过 48 字符、4 个空格分隔词，只含英文字母、数字、空格、撇号、连字符及 `+/#`，且含英文字母；查询 ECDICT 命中则展示完整释义，未收录或释义为空才继续机翻。中文、内部换行或句子标点直接机翻。词库读取故障只提示并提供显式 `translateMachineOnly(_:)`，不当成未收录；没有自动重试。Qwen 的 `translateWithQwen(_:)` 始终发送原文，不使用词典或机翻结果，不要求主入口先成功。
+- `LocalDictionary` 在后台线程通过系统 SQLite 执行参数化只读查询，数据库缺失/损坏/架构不兼容返回不可用。匹配大小写和撇号归一化后的精确词头，转换释义中的字面换行；`exchange` 的 `0:` 原形最多额外查一次，不猜测词根、不递归。生成器固定上游提交、校验哈希，并同步输出来源和许可证；运行时不下载或更新词库。
+- 一份 `Task<Void, Never>?` 管理查词及后续机翻，创建 Task 前锁定，查询期间禁用编辑、设置和请求按钮。仅在联网前校验相应凭据；查词不依赖凭据。请求期间提供取消按钮及 Esc 取消；取消后不发布结果、不继续机翻、不自动重试，不能保证已发出的请求尚未在服务端计费。外部点击仅隐藏弹窗，退出时取消请求。主结果与 AI 结果相互独立，失败保留原有内容及来源；修改原文清除两区内容、错误及恢复入口。
+- 无输入、缺凭据、机翻请求失败、打开窗口、修改文本、保存设置、热键打开都不得自动进入 Qwen 方法。调用路由在 controller 内完成；词库使用独立只读查询实现，不建立查询历史。
 
 ### 4. 固定全局快捷键，不引入键盘监听权限
 
@@ -89,9 +89,9 @@
 
 依赖步骤 2–4 完成并通过行为验证。
 
-- 新增 `Packaging/Info.plist`，固定 `CFBundleExecutable=Dandan`、`CFBundleIdentifier=local.dandan.translator`、`CFBundleName=Dandan`、`CFBundleDisplayName=蛋蛋翻译`、`CFBundlePackageType=APPL`、`CFBundleShortVersionString=1.0`、`CFBundleVersion=1`、`LSMinimumSystemVersion=14.0`、`LSUIElement=true`、`NSHighResolutionCapable=true`。不加 ATS 明文网络豁免。
-- 新增 `scripts/package-app.sh`，以项目根目录为基准执行 `swift build -c release --arch arm64 --product Dandan`，使用同样配置的 `swift build --show-bin-path` 定位可执行文件，复制到 `dist/Dandan.app/Contents/MacOS/Dandan`，复制 plist 到 `Contents/Info.plist`，执行本机 ad-hoc 签名 `codesign --force --sign - dist/Dandan.app`。仅更新这些明确生成文件，不递归清空 dist，也不覆盖 Applications 中的现有 app。
-- app 包不带探针、测试、调试符号、SwiftPM 缓存或自带运行时。用户直接运行 `dist/Dandan.app`，可自行拖入 Applications；不需要付费开发者账户，不做发布、公证、自动更新或登录自启动。运行时不驻留后台定时器、不预热网络；关闭弹窗后除系统事件外无主动工作。
+- `Packaging/Info.plist` 固定 `CFBundleExecutable=Dandan`、`CFBundleIdentifier=local.dandan.translator`、`CFBundleName=蛋蛋翻译`、`CFBundleDisplayName=蛋蛋翻译`、`CFBundlePackageType=APPL`、`CFBundleShortVersionString=1.0`、`CFBundleVersion=1`、`LSMinimumSystemVersion=14.0`、`LSUIElement=true`、`NSHighResolutionCapable=true`。不加 ATS 明文网络豁免。
+- `scripts/package-app.sh` 在项目根目录执行 `swift build -c release --arch arm64 --product Dandan`，通过 `swift build --show-bin-path` 定位可执行文件，生成 `dist/蛋蛋翻译.app`，包含 plist、图标和 SwiftPM 资源包。使用本机 `Frog Local Code Signing` 自签名证书签名并执行严格签名校验；证书不可用时报错，不使用 ad-hoc 回退。脚本不自动覆盖 Applications；安装需用户当次授权，旧包按原名归档到 `dist/install-backup/<时间戳>/`。
+- app 包不带探针、测试、调试符号、SwiftPM 缓存或自带运行时。运行 `dist/蛋蛋翻译.app` 或已安装的 `/Applications/蛋蛋翻译.app`；本机自签名不等于 Apple 公证，不做对外发布、自动更新或登录自启动。运行时不驻留后台定时器、不预热网络；关闭弹窗后除系统事件外无主动工作。
 
 ## Verification
 
@@ -111,12 +111,12 @@
 - `alibabaSignatureSelfCheck()` 官方 V3 向量正确；原文 `C++ & 你好\n50% = 好` 经实际请求 formData 编码再解码完全保持原样，覆盖 `+ & % =` 和换行，验证五字段、无 query、headers 和签名使用精确编码 body 的 SHA256。
 - 阿里顶层 `Code=200`、`Data.Translated` 成功提取并保留换行；HTTP 200 下业务失败仍抛错（覆盖 `10009/10010/10013`），OpenAPI 字符串错误码得到脱敏说明；HTTP 500、坏 JSON、缺失 Data、空译文和旧包装不能当成功。验证 5000 UTF-16 单元可发送、5001 本地拒绝且零请求，含 emoji 以 UTF-16 而非字符或 Unicode scalar 计数；缺凭据、空输入均零请求。
 - Qwen 非 2xx 错误、空 choices 和 `finish_reason=length` 不被当成功；有效响应提取实际译文。
-- 在主 actor 创建 controller，注入使用独立 stub session 的同一个 TranslationClient 和测试凭据；模拟原文修改（含中文与非中文原文的方向自动判定）、阿里云机器翻译按钮/⌘↩ 路径以及阿里云机器翻译失败，累计 Qwen 请求数始终为 0；唯有调用 AI 按钮动作后增加为 1，且 AI 请求的原文不是阿里云机器翻译译文、方向与机器翻译一致。验证缺 Qwen 凭据不阻止阿里云机器翻译。为这些测试提供内部 initializer 注入点，不扩大公开 API。
+- 主 actor 创建 controller，注入隔离 URLSession、测试凭据及词典查询。验证词典命中零联网、未收录仅一次机翻、词库故障需显式恢复、句子直接机翻、AI 独立发送原文、缺凭据及重复提交边界。独立临时 SQLite 覆盖多义内容、原形缺失/循环、大小写与撇号、空释义、只读访问、SQL 特殊输入及坏库分类；不依赖用户系统词典或真实钥匙串。
 - 同一原文先阿里云机器翻译成功再 AI 失败，机翻译文区内容和来源保持不变，AI 错误单独可见；再 AI 成功后，两个译文区同时显示各自结果。请求中再次触发按钮不能增加请求数。以上是消费可见的计费与状态边界，不用“仅未抛异常”代替断言。
 
 ### C. 真实 app 冒烟（对应步骤 2–5）
 
-执行 `bash scripts/package-app.sh`、`codesign --verify --strict dist/Dandan.app`、`open dist/Dandan.app`。在本机实际 GUI 上验证，不以测试替代：
+执行 `bash scripts/package-app.sh`、`codesign --verify --strict dist/蛋蛋翻译.app`、`open dist/蛋蛋翻译.app`。安装后还须核验 `/Applications/蛋蛋翻译.app` 的签名、内容与实际运行路径。在本机实际 GUI 上验证，不以测试替代：
 
 | 操作 | 必须观察到的结果 |
 | --- | --- |
@@ -126,11 +126,14 @@
 | Esc/点击外部，再次打开 | 弹窗收起后仍可重开；当前内容保留；中文输入法和 ⌘V 正常 |
 | 输入 `The meeting starts at nine.`，等待片刻 | 不自动请求、不显示自动译文；状态标签显示判定方向“英文 → 中文” |
 | 输入中文原文 | 判定方向显示“中文 → 英文” |
-| 点击机器翻译或 ⌘↩ | 只有阿里云机器翻译请求，机翻译文区结果表达“会议九点开始”，来源“阿里云机器翻译” |
+| 对上述完整句子点击翻译或 ⌘↩ | 仅机翻请求，结果标明阿里云来源；无需切换模式 |
 | 已有机器翻译结果时点击 AI 翻译 | 这时才发精确 `qwen-mt-flash` 请求；机翻译文区原样保留，AI 译文区显示结果，来源 Qwen-MT-Flash，两结果同时可见 |
 | 清空 Qwen 凭据后使用阿里云机器翻译/再点 AI | 阿里云机器翻译可用；AI 明确提示缺凭据，既不请求 Qwen，也不改调阿里云机器翻译 |
 | 暂时使用无效阿里云 AccessKey Secret、点机器翻译 | 出现签名/认证错误，不发生 Qwen 请求；验后恢复原凭据 |
 | 从无结果时 AI 直接翻译 | 无需先调用阿里云机器翻译；发送原文，返回自动判定方向的结果 |
+| 输入 `bank`、`temporary`、`take off` 并点击翻译 | 离线展示库内多义释义，不调用网络；来源为 ECDICT |
+| 输入 `gave` 并点击翻译 | 保留该词释义并追加 `give` 原形释义，不递归扩展 |
+| 英文候选未收录 / 词库读取故障 | 前者继续机翻；后者提示错误，仅显式点击恢复按钮才机翻 |
 | 关闭弹窗/退出重开进程 | 同进程保留内容，重启不保留原文/译文；凭据仍可从钥匙串读取 |
 
 使用 Instruments 的 Network 模板观察两域名的请求发生时机，不能仅凭结果标签推断“没有请求 AI”。用现有 UI 自动化权限或人工实际操作，截图时不包含凭据；如果执行环境无法操控 AppKit，就让用户按上述表在本机操作并记录结果，不能伪称看过 UI。多屏时按可见图标的实际 anchor 验证位置；菜单栏自动隐藏时先显露图标再验证，不把显示在主屏中央当通过。修改/清空真实凭据的场景须由用户确认已安全保留原值并能够重新录入；否则只跑隔离测试，不覆盖钥匙串现有值，并将该 GUI 场景标为未执行。
@@ -139,9 +142,9 @@
 
 ### D. 小巧、内存和启动速度的实测
 
-- 只测 Release 包，关闭 debugger，排除首次钥匙串授权时间。执行 `du -sk dist/Dandan.app` 记录实际 KiB；检查包内仅可执行文件与配置，不包含开发依赖。
+- 只测 Release 包，关闭 debugger，排除首次钥匙串授权时间。执行 `du -sk dist/蛋蛋翻译.app` 记录实际 KiB；检查包内仅可执行文件、配置与正式资源，不包含开发依赖。
 - 打开 app，隐藏弹窗空闲 30 秒，用 Activity Monitor 记录 Memory 与 CPU；完成两种翻译后再隐藏空闲 30 秒记录同样数据。记录物理内存口径，不能拿虚拟地址空间或编译器进程算 app 内存。连续打开/关闭 20 次后复测，确认没有每次创建一份 controller/session 导致的持续增长。
-- 本机已确认存在 Instruments `App Launch`、`Activity Monitor`、`Allocations`、`Network` 模板。启动测量使用 `xcrun xctrace record --template 'App Launch' --time-limit 5s --output /tmp/Dandan-Launch-1.trace --launch -- "$PWD/dist/Dandan.app/Contents/MacOS/Dandan"`；若该输出路径已存在，使用尚不存在的数字后缀，不覆盖旧记录。每次先退出被测 app，做 5 次独立进程启动并从 trace 读取到菜单栏可交互阶段的时间，报告中位数，说明这不是重启系统后的冷缓存测试。若模板不能标出菜单栏可交互点，使用 Instruments 时间线与屏幕录制关联，不用 `open` 命令返回时间冒充启动时间。
+- 本机已确认存在 Instruments `App Launch`、`Activity Monitor`、`Allocations`、`Network` 模板。启动测量使用 `xcrun xctrace record --template 'App Launch' --time-limit 5s --output /tmp/Dandan-Launch-1.trace --launch -- "$PWD/dist/蛋蛋翻译.app/Contents/MacOS/Dandan"`；若该输出路径已存在，使用尚不存在的数字后缀，不覆盖旧记录。每次先退出被测 app，做 5 次独立进程启动并从 trace 读取到菜单栏可交互阶段的时间，报告中位数，说明这不是重启系统后的冷缓存测试。若模板不能标出菜单栏可交互点，使用 Instruments 时间线与屏幕录制关联，不用 `open` 命令返回时间冒充启动时间。
 - 初始工程目标：包体 ≤10 MiB、菜单栏可交互启动中位数 ≤1 秒、翻译后隐藏空闲内存约 ≤60 MiB、稳态 CPU 接近 0%。这些是待实测的目标，不是已验证承诺；偏离时用 Allocations/Time Profiler 判断是否由应用重复分配、常驻工作或启动期 I/O 导致，修正应用问题后再报告数值。若剩余差异来自系统框架基线，明确报出实际值与口径，不隐藏差异或追加重型优化框架。
 
 ## Assumptions & contingencies
