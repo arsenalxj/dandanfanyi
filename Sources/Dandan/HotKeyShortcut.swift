@@ -1,13 +1,43 @@
 import AppKit
 import Carbon
 
+enum HotKeyAction: String, CaseIterable, Codable, Sendable {
+    case toggleInput
+    case translateSelection
+    case translateScreenshot
+
+    var title: String {
+        switch self {
+        case .toggleInput: "唤起窗口"
+        case .translateSelection: "划词翻译"
+        case .translateScreenshot: "截图翻译"
+        }
+    }
+
+    var defaultShortcut: HotKeyShortcut {
+        switch self {
+        case .toggleInput: .defaultShortcut
+        case .translateSelection: .defaultSelection
+        case .translateScreenshot: .defaultScreenshot
+        }
+    }
+}
+
 struct HotKeyShortcut: Codable, Equatable, Sendable {
     let keyCode: UInt32
     let modifiers: UInt32
 
     static let defaultShortcut = HotKeyShortcut(
         keyCode: UInt32(kVK_ANSI_T),
-        modifiers: UInt32(controlKey | optionKey | cmdKey)
+        modifiers: UInt32(optionKey | shiftKey)
+    )
+    static let defaultSelection = HotKeyShortcut(
+        keyCode: UInt32(kVK_ANSI_D),
+        modifiers: UInt32(optionKey | shiftKey)
+    )
+    static let defaultScreenshot = HotKeyShortcut(
+        keyCode: UInt32(kVK_ANSI_S),
+        modifiers: UInt32(optionKey | shiftKey)
     )
 
     init(keyCode: UInt32, modifiers: UInt32) {

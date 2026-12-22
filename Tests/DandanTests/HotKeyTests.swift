@@ -14,8 +14,10 @@ final class HotKeyTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
-    func testDefaultAndPhysicalKeyDisplayIgnoreInputCharacters() throws {
-        XCTAssertEqual(HotKeyShortcut.defaultShortcut.displayName, "⌃⌥⌘T")
+    func testDefaultsAndPhysicalKeyDisplayIgnoreInputCharacters() throws {
+        XCTAssertEqual(HotKeyShortcut.defaultShortcut.displayName, "⌥⇧T")
+        XCTAssertEqual(HotKeyShortcut.defaultSelection.displayName, "⌥⇧D")
+        XCTAssertEqual(HotKeyShortcut.defaultScreenshot.displayName, "⌥⇧S")
         let shortcut = try XCTUnwrap(HotKeyShortcut(event: event(
             keyCode: kVK_ANSI_T, flags: [.control, .option, .command, .shift, .capsLock]
         )))
@@ -58,9 +60,6 @@ final class HotKeyTests: XCTestCase, @unchecked Sendable {
             XCTAssertNil(HotKeyShortcut(event: try event(keyCode: key, flags: .command)))
         }
         XCTAssertNil(HotKeyShortcut(event: try event(keyCode: kVK_ANSI_A, flags: .command, type: .keyUp)))
-        for flag in [NSEvent.ModifierFlags.control, .option, .command] {
-            XCTAssertNotNil(HotKeyShortcut(event: try event(keyCode: kVK_ANSI_A, flags: flag)))
-        }
     }
 
     @MainActor
@@ -70,28 +69,22 @@ final class HotKeyTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
-    func testMissingCorruptAndInvalidPreferencesFallBackWithoutOverwriting() throws {
+    func testLegacyMigrationPreservesCustomToggleAndMarksDuplicateNewAction() throws {
         let (defaults, suite) = try isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
-        let absent = GlobalHotKey(defaults: defaults) {}
-        XCTAssertEqual(absent.shortcut, .defaultShortcut)
-        XCTAssertNil(absent.registrationStatus)
-        XCTAssertFalse(absent.isRegistered)
-        XCTAssertNil(defaults.object(forKey: GlobalHotKey.defaultsKey))
-        let invalidValues = [
-            Data("not json".utf8),
-            try JSONEncoder().encode(HotKeyShortcut(keyCode: UInt32(kVK_ANSI_T), modifiers: UInt32(shiftKey))),
-            try JSONEncoder().encode(HotKeyShortcut(keyCode: 255, modifiers: UInt32(cmdKey))),
-            try JSONEncoder().encode(HotKeyShortcut(keyCode: UInt32(kVK_ANSI_T), modifiers: UInt32(cmdKey) | (1 << 31)))
-        ]
-        for data in invalidValues {
-            defaults.set(data, forKey: GlobalHotKey.defaultsKey)
-            let hotKey = GlobalHotKey(defaults: defaults) {}
-            XCTAssertEqual(hotKey.shortcut, .defaultShortcut)
-            XCTAssertEqual(defaults.data(forKey: GlobalHotKey.defaultsKey), data)
-        }
-        XCTAssertTrue(GlobalHotKey.failureDescription(OSStatus(eventHotKeyExistsErr)).contains("占用"))
-        XCTAssertTrue(GlobalHotKey.failureDescription(OSStatus(paramErr)).contains(String(paramErr)))
+
+        // 老用户将唤起键自定义为 ⌥⇧D（与新增划词默认键重复）
+        defaults.set(try JSONEncoder().encode(HotKeyShortcut.defaultSelection), forKey: HotKeyManager.legacyDefaultsKey)
+        let manager = HotKeyManager(defaults: defaults) { _ in }
+        defer { manager.unregisterAll() }
+        XCTAssertEqual(manager.shortcut(for: .toggleInput), .defaultSelection)
+        XCTAssertEqual(manager.shortcut(for: .translateSelection), .defaultSelection)
+
+        manager.register(.toggleInput)
+        let selectionStatus = manager.register(.translateSelection)
+        XCTAssertEqual(selectionStatus, OSStatus(eventHotKeyExistsErr))
+        XCTAssertNotNil(manager.conflictDescription(for: .translateSelection))
+        XCTAssertTrue(manager.hasConflict)
     }
 
     @MainActor
@@ -121,80 +114,162 @@ final class HotKeyTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
-    func testRealConflictPreservesOldRegistrationThenReplacementPersistsAndReleasesIt() throws {
+    func testRealConflictAndDuplicatePreserveOldRegistrationThenReplacementPersists() throws {
         let (defaults, suite) = try isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
-        let (oldShortcut, reservedOld) = try reserveAvailableShortcut()
-        var oldReservation: EventHotKeyRef? = reservedOld
-        defer { if let oldReservation { UnregisterEventHotKey(oldReservation) } }
-        let (newShortcut, reservedNew) = try reserveAvailableShortcut()
-        var newReservation: EventHotKeyRef? = reservedNew
-        defer { if let newReservation { UnregisterEventHotKey(newReservation) } }
-        let oldData = try JSONEncoder().encode(oldShortcut)
-        defaults.set(oldData, forKey: GlobalHotKey.defaultsKey)
-        let hotKey = GlobalHotKey(defaults: defaults) {}
-        defer { hotKey.unregister() }
-        XCTAssertEqual(hotKey.shortcut, oldShortcut)
-        UnregisterEventHotKey(reservedOld)
-        oldReservation = nil
-        XCTAssertEqual(hotKey.register(), noErr)
-        XCTAssertEqual(hotKey.register(), noErr)
-        XCTAssertEqual(hotKey.update(oldShortcut), noErr)
-        XCTAssertTrue(hotKey.isRegistered)
-        XCTAssertEqual(hotKey.registrationStatus, noErr)
-        XCTAssertEqual(hotKey.update(newShortcut), OSStatus(eventHotKeyExistsErr))
-        XCTAssertEqual(hotKey.shortcut, oldShortcut)
-        XCTAssertEqual(hotKey.registrationStatus, noErr)
-        XCTAssertTrue(hotKey.isRegistered)
-        XCTAssertEqual(defaults.data(forKey: GlobalHotKey.defaultsKey), oldData)
-        let (oldStatus, unexpectedOldRef) = registerExternally(oldShortcut)
-        if let unexpectedOldRef { UnregisterEventHotKey(unexpectedOldRef) }
-        XCTAssertEqual(oldStatus, OSStatus(eventHotKeyExistsErr))
 
-        UnregisterEventHotKey(reservedNew)
-        newReservation = nil
-        XCTAssertEqual(hotKey.update(newShortcut), noErr)
-        XCTAssertEqual(hotKey.shortcut, newShortcut)
-        XCTAssertTrue(hotKey.statusDescription.contains(newShortcut.displayName))
-        XCTAssertEqual(GlobalHotKey(defaults: defaults) {}.shortcut, newShortcut)
-        let (releasedOldStatus, releasedOldRef) = registerExternally(oldShortcut)
-        oldReservation = releasedOldRef
-        XCTAssertEqual(releasedOldStatus, noErr)
-        hotKey.unregister()
-        hotKey.unregister()
-        XCTAssertFalse(hotKey.isRegistered)
-        XCTAssertNil(hotKey.registrationStatus)
-        let (releasedNewStatus, releasedNewRef) = registerExternally(newShortcut)
-        newReservation = releasedNewRef
-        XCTAssertEqual(releasedNewStatus, noErr)
+        let (k1, r1) = try reserveAvailableShortcut()
+        var hold1: EventHotKeyRef? = r1
+        defer { if let hold1 { UnregisterEventHotKey(hold1) } }
+        let (k2, r2) = try reserveAvailableShortcut()
+        var hold2: EventHotKeyRef? = r2
+        defer { if let hold2 { UnregisterEventHotKey(hold2) } }
+        let (k3, r3) = try reserveAvailableShortcut()
+        var hold3: EventHotKeyRef? = r3
+        defer { if let hold3 { UnregisterEventHotKey(hold3) } }
+        let (k4, r4) = try reserveAvailableShortcut()
+        var hold4: EventHotKeyRef? = r4
+        defer { if let hold4 { UnregisterEventHotKey(hold4) } }
+
+        let saved: [String: HotKeyShortcut] = [
+            HotKeyAction.toggleInput.rawValue: k1,
+            HotKeyAction.translateSelection.rawValue: k2,
+            HotKeyAction.translateScreenshot.rawValue: k3
+        ]
+        defaults.set(try JSONEncoder().encode(saved), forKey: HotKeyManager.defaultsKey)
+
+        UnregisterEventHotKey(r1); hold1 = nil
+        UnregisterEventHotKey(r2); hold2 = nil
+        UnregisterEventHotKey(r3); hold3 = nil
+
+        let manager = HotKeyManager(defaults: defaults) { _ in }
+        defer { manager.unregisterAll() }
+        manager.registerAll()
+
+        // 应用内重复冲突拒绝
+        XCTAssertEqual(manager.update(.toggleInput, to: k2), .duplicate(.translateSelection))
+        XCTAssertEqual(manager.shortcut(for: .toggleInput), k1)
+
+        // 系统占用冲突保留旧键（k4 被外部占用）
+        XCTAssertEqual(manager.update(.toggleInput, to: k4), .systemConflict(OSStatus(eventHotKeyExistsErr)))
+        XCTAssertEqual(manager.shortcut(for: .toggleInput), k1)
+        XCTAssertTrue(manager.isRegistered(.toggleInput))
+
+        // 释放 k4 后替换成功并释放旧键 k1
+        UnregisterEventHotKey(r4); hold4 = nil
+        XCTAssertEqual(manager.update(.toggleInput, to: k4), .success)
+        XCTAssertEqual(manager.shortcut(for: .toggleInput), k4)
+        let (oldStatus, oldRef) = registerExternally(k1)
+        hold1 = oldRef
+        XCTAssertEqual(oldStatus, noErr)
     }
 
     @MainActor
-    func testStartupFailureRetainsStatusAndFailedUpdatesDoNotChangeState() throws {
+    func testRestoreDefaultsReassignsExistingRegistrationsWithoutReleasingThem() throws {
         let (defaults, suite) = try isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
-        let (occupiedShortcut, reservation) = try reserveAvailableShortcut()
-        var blocker: EventHotKeyRef? = reservation
-        defer { if let blocker { UnregisterEventHotKey(blocker) } }
-        let data = try JSONEncoder().encode(occupiedShortcut)
-        defaults.set(data, forKey: GlobalHotKey.defaultsKey)
-        let hotKey = GlobalHotKey(defaults: defaults) {}
-        defer { hotKey.unregister() }
-        XCTAssertEqual(hotKey.update(occupiedShortcut), OSStatus(eventHotKeyExistsErr))
-        XCTAssertNil(hotKey.registrationStatus)
-        XCTAssertFalse(hotKey.isRegistered)
-        XCTAssertEqual(hotKey.register(), OSStatus(eventHotKeyExistsErr))
-        XCTAssertEqual(hotKey.registrationStatus, OSStatus(eventHotKeyExistsErr))
-        XCTAssertTrue(hotKey.statusDescription.contains("占用"))
-        XCTAssertEqual(hotKey.update(occupiedShortcut), OSStatus(eventHotKeyExistsErr))
-        XCTAssertEqual(hotKey.update(HotKeyShortcut(keyCode: 255, modifiers: 0)), OSStatus(paramErr))
-        XCTAssertEqual(hotKey.registrationStatus, OSStatus(eventHotKeyExistsErr))
-        XCTAssertEqual(hotKey.shortcut, occupiedShortcut)
-        XCTAssertEqual(defaults.data(forKey: GlobalHotKey.defaultsKey), data)
-        UnregisterEventHotKey(reservation)
-        blocker = nil
-        XCTAssertEqual(hotKey.register(), noErr)
-        XCTAssertEqual(hotKey.registrationStatus, noErr)
-        XCTAssertTrue(hotKey.isRegistered)
+        var reserved: [(HotKeyShortcut, EventHotKeyRef)] = []
+        defer { for (_, ref) in reserved { UnregisterEventHotKey(ref) } }
+        for _ in HotKeyAction.allCases { reserved.append(try reserveAvailableShortcut()) }
+        let keys = reserved.map(\.0)
+        let targets: [HotKeyAction: HotKeyShortcut] = [.toggleInput: keys[0], .translateSelection: keys[1], .translateScreenshot: keys[2]]
+        let manager = HotKeyManager(defaults: defaults) { _ in }
+        defer { manager.unregisterAll() }
+        for (_, ref) in reserved { UnregisterEventHotKey(ref) }
+        reserved.removeAll()
+        XCTAssertEqual(manager.replaceAll(with: [.toggleInput: keys[1], .translateSelection: keys[0], .translateScreenshot: keys[2]]), .success)
+        XCTAssertEqual(manager.replaceAll(with: targets), .success)
+        for action in HotKeyAction.allCases {
+            let expected = try XCTUnwrap(targets[action])
+            XCTAssertEqual(manager.shortcut(for: action), expected)
+            let (status, ref) = registerExternally(expected)
+            if let ref { UnregisterEventHotKey(ref) }
+            XCTAssertEqual(status, OSStatus(eventHotKeyExistsErr))
+        }
+    }
+
+    @MainActor
+    func testRelaunchHandsOffAllKeysAndRollsBackInvalidReplacement() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var reserved: [(HotKeyShortcut, EventHotKeyRef)] = []
+        defer { for (_, ref) in reserved { UnregisterEventHotKey(ref) } }
+        for _ in HotKeyAction.allCases { reserved.append(try reserveAvailableShortcut()) }
+        let bindings = Dictionary(uniqueKeysWithValues: zip(HotKeyAction.allCases, reserved.map(\.0)))
+        let original = HotKeyManager(defaults: defaults) { _ in }
+        let replacement: HotKeyManager
+        defer { original.unregisterAll() }
+        for (_, ref) in reserved { UnregisterEventHotKey(ref) }
+        reserved.removeAll()
+        XCTAssertEqual(original.replaceAll(with: bindings), .success)
+        replacement = HotKeyManager(defaults: defaults) { _ in }
+        defer { replacement.unregisterAll() }
+        var exits = 0
+        for pid in [pid_t(-1), getpid(), pid_t(0)] {
+            do {
+                try await PermissionManager.relaunchApp(hotKeys: original, start: {
+                    if pid < 0 { throw CocoaError(.executableNotLoadable) }
+                    return pid
+                }, terminate: { exits += 1 })
+                XCTFail("启动失败或仍指向当前实例时不能退出")
+            } catch {
+                XCTAssertEqual(exits, 0)
+                for action in HotKeyAction.allCases { XCTAssertTrue(original.isRegistered(action)) }
+            }
+        }
+        try await PermissionManager.relaunchApp(hotKeys: original, start: {
+            replacement.registerAll()
+            for action in HotKeyAction.allCases {
+                XCTAssertTrue(replacement.isRegistered(action))
+                XCTAssertEqual(replacement.shortcut(for: action), bindings[action])
+            }
+            return getpid() + 1
+        }, terminate: { exits += 1 })
+        XCTAssertEqual(exits, 1)
+        for action in HotKeyAction.allCases { XCTAssertFalse(original.isRegistered(action)) }
+    }
+
+    @MainActor
+    func testRestoreDefaultsRollsBackAtomicallyOnExternalConflict() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let (k1, r1) = try reserveAvailableShortcut()
+        var hold1: EventHotKeyRef? = r1
+        defer { if let hold1 { UnregisterEventHotKey(hold1) } }
+        let (k2, r2) = try reserveAvailableShortcut()
+        var hold2: EventHotKeyRef? = r2
+        defer { if let hold2 { UnregisterEventHotKey(hold2) } }
+        let (k3, r3) = try reserveAvailableShortcut()
+        var hold3: EventHotKeyRef? = r3
+        defer { if let hold3 { UnregisterEventHotKey(hold3) } }
+
+        let saved: [String: HotKeyShortcut] = [
+            HotKeyAction.toggleInput.rawValue: k1,
+            HotKeyAction.translateSelection.rawValue: k2,
+            HotKeyAction.translateScreenshot.rawValue: k3
+        ]
+        defaults.set(try JSONEncoder().encode(saved), forKey: HotKeyManager.defaultsKey)
+        UnregisterEventHotKey(r1); hold1 = nil
+        UnregisterEventHotKey(r2); hold2 = nil
+        UnregisterEventHotKey(r3); hold3 = nil
+
+        let manager = HotKeyManager(defaults: defaults) { _ in }
+        defer { manager.unregisterAll() }
+        manager.registerAll()
+
+        // 外部抢占默认截图键 ⌥⇧S，验证恢复默认整体回滚，不出现半成功状态
+        let (blockStatus, blockRef) = registerExternally(.defaultScreenshot)
+        defer { if let blockRef { UnregisterEventHotKey(blockRef) } }
+        // 默认键已被用户的应用注册时，直接利用现有冲突，不注销对方的绑定。
+        XCTAssertTrue(blockStatus == noErr || blockStatus == OSStatus(eventHotKeyExistsErr))
+
+        XCTAssertEqual(manager.restoreDefaults(), .systemConflict(OSStatus(eventHotKeyExistsErr)))
+        XCTAssertEqual(manager.shortcut(for: .toggleInput), k1)
+        XCTAssertEqual(manager.shortcut(for: .translateSelection), k2)
+        XCTAssertEqual(manager.shortcut(for: .translateScreenshot), k3)
+        XCTAssertTrue(manager.isRegistered(.toggleInput))
+        XCTAssertTrue(manager.isRegistered(.translateSelection))
+        XCTAssertTrue(manager.isRegistered(.translateScreenshot))
     }
 }

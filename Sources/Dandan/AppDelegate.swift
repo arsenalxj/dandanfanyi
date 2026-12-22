@@ -2,20 +2,23 @@ import AppKit
 import TranslationCore
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
-    private var hotKey: GlobalHotKey?
-    private var popover: NSPopover?
-    private var pages: PopoverPages?
+    private let preferences = AppPreferences()
+    private var hotKeyManager: HotKeyManager?
+    private var panelController: FloatingPanelController?
+    private var pages: PanelPages?
     private var translator: TranslationViewController?
     private var settings: SettingsViewController?
     private var credentialEditor: CredentialsViewController?
     private var credentialStore: CredentialStore?
     private let client: TranslationClient?
+    private var floatingOrb: SelectionFloatingIconController?
+    private let screenshotService = ScreenshotOCRService()
+
     private var credentials: APICredentials?
     private var loadTask: Task<Void, Never>?
-    /// 翻译页当前目标高度；设置页固定使用基准高度，避免继承翻译结果撑高的尺寸。
-    private var translationHeight: CGFloat = 480
+    private var translationHeight: CGFloat = 268
 
     init(credentialStore: CredentialStore? = nil, client: TranslationClient? = nil) {
         self.credentialStore = credentialStore
@@ -24,7 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        screenshotService.cleanUpAbandonedCaptures()
         createMenus()
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
             if let url = AppResources.bundle?.url(forResource: "StatusIcon", withExtension: "tiff"),
@@ -39,78 +44,266 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.setAccessibilityIdentifier("dandanStatusItem")
             button.toolTip = "蛋蛋翻译"
             button.target = self
-            button.action = #selector(togglePopover)
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         statusItem = item
-        let key = GlobalHotKey { [weak self] in
-            guard let self else { return }
-            if self.settings?.handleRegisteredShortcut() != true { self.showPopover() }
+
+        let manager = HotKeyManager { [weak self] action in
+            self?.handleHotKey(action)
         }
-        _ = key.register()
-        hotKey = key
+        manager.registerAll()
+        hotKeyManager = manager
+
+        let orb = SelectionFloatingIconController(preferences: preferences)
+        orb.shouldSuppress = { [weak self] in
+            guard let self else { return true }
+            return self.translator?.captureTask != nil || (self.panelController?.isVisible == true && self.panelController?.panel.isKeyWindow == true)
+        }
+        orb.onTrigger = { [weak self] point, context in
+            self?.performSelectionCapture(anchor: point, preCapturedContext: context)
+        }
+        orb.refreshMonitoring()
+        floatingOrb = orb
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(applicationDidBecomeActiveNotification),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
         refreshShortcutStatus()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self)
         translator?.cancelTranslation()
         settings?.stopInteractions()
         credentialEditor?.cancelSave()
         loadTask?.cancel()
-        hotKey?.unregister()
+        hotKeyManager?.unregisterAll()
+        floatingOrb?.stopMonitoring()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
     }
 
-    @objc private func togglePopover(_ sender: Any?) {
-        if popover?.isShown == true { closePopover() }
-        else { showPopover() }
+    @objc private func applicationDidBecomeActiveNotification() {
+        floatingOrb?.refreshMonitoring()
+        settings?.refreshAll()
     }
 
-    private func showPopover() {
-        guard let button = statusItem?.button, button.window != nil else { return }
-        if popover == nil { createPopover() }
-        guard let popover else { return }
-        refreshShortcutStatus()
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        if pages?.current === settings { settings?.focusFirstField() }
-        else { translator?.focusInput() }
-        if credentials == nil, loadTask == nil { loadCredentials() }
-    }
+    // MARK: - 菜单栏点击（左击开关，右击快捷菜单）
 
-    private func closePopover() { popover?.performClose(nil) }
-
-    func popoverDidClose(_ notification: Notification) { settings?.stopInteractions() }
-
-    private func refreshShortcutStatus() {
-        guard let hotKey else { return }
-        statusItem?.button?.toolTip = "蛋蛋翻译 · \(hotKey.shortcut.displayName) · \(hotKey.statusDescription)"
-        translator?.updateShortcut(hotKey.shortcut.displayName, warning: hotKey.isRegistered ? nil : hotKey.statusDescription)
-    }
-
-    private func createPopover() {
-        let translator = TranslationViewController(client: client ?? TranslationClient())
-        translator.onSettings = { [weak self] in self?.showSettings() }
-        translator.onShortcutSettings = { [weak self] in
-            self?.showSettings()
-            self?.settings?.showShortcut()
+    @objc private func handleStatusItemClick(_ sender: Any?) {
+        floatingOrb?.hide()
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            showStatusContextMenu()
+            return
         }
+        toggleFromMenuBar()
+    }
+
+    private func toggleFromMenuBar() {
+        ensurePanel()
+        guard let panelController else { return }
+        // 若刚因点击菜单栏按钮触发了外部点击自动收起，不再重新打开，避免闪一下又弹回。
+        if panelController.isVisible {
+            closePanel()
+            return
+        }
+        if panelController.recentlyAutoClosed {
+            return
+        }
+        let placement: PanelPlacement
+        if let button = statusItem?.button, let buttonWindow = button.window {
+            let rect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+            placement = .belowStatusItem(rect)
+        } else {
+            placement = .centerTop
+        }
+        openPanel(placement: placement, keepPositionIfPinned: false, selectAll: true)
+    }
+
+    private func showStatusContextMenu() {
+        guard let button = statusItem?.button else { return }
+        let menu = NSMenu()
+        let toggleName = hotKeyManager?.toggleDisplayName ?? HotKeyShortcut.defaultShortcut.displayName
+        let selName = hotKeyManager?.shortcut(for: .translateSelection).displayName ?? HotKeyShortcut.defaultSelection.displayName
+        let ocrName = hotKeyManager?.shortcut(for: .translateScreenshot).displayName ?? HotKeyShortcut.defaultScreenshot.displayName
+
+        menu.addItem(withTitle: "唤起翻译（\(toggleName)）", action: #selector(menuOpenTranslate), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "划词翻译（\(selName)）", action: #selector(menuSelectionTranslate), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "截图翻译（\(ocrName)）", action: #selector(menuScreenshotTranslate), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "设置…", action: #selector(menuOpenSettings), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出蛋蛋翻译", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
+    @objc private func menuOpenTranslate() {
+        openPanel(placement: .centerTop, keepPositionIfPinned: false, selectAll: true)
+    }
+
+    @objc private func menuSelectionTranslate() {
+        let anchor = NSEvent.mouseLocation
+        let context = SelectionCaptureService.snapshotCurrentSource(at: anchor)
+        performSelectionCapture(anchor: anchor, preCapturedContext: context)
+    }
+
+    @objc private func menuScreenshotTranslate() {
+        performScreenshotCapture()
+    }
+
+    @objc private func menuOpenSettings() {
+        openPanel(placement: .centerTop, keepPositionIfPinned: false, selectAll: false)
+        showSettings(.triggers)
+    }
+
+    // MARK: - 全局热键分发
+
+    private func handleHotKey(_ action: HotKeyAction) {
+        if panelController?.panel.isKeyWindow == true, pages?.current === settings,
+           settings?.handleRegisteredShortcut(action) == true {
+            return
+        }
+        floatingOrb?.hide()
+        switch action {
+        case .toggleInput:
+            handleToggleHotKey()
+        case .translateSelection:
+            let anchor = NSEvent.mouseLocation
+            let context = SelectionCaptureService.snapshotCurrentSource(at: anchor)
+            performSelectionCapture(anchor: anchor, preCapturedContext: context)
+        case .translateScreenshot:
+            performScreenshotCapture()
+        }
+    }
+
+    private func handleToggleHotKey() {
+        ensurePanel()
+        guard let panelController else { return }
+        if translator?.captureTask != nil { translator?.cancelTranslation() }
+        if panelController.isVisible {
+            if panelController.isPinned {
+                showTranslation()
+                panelController.panel.orderFrontRegardless()
+                panelController.panel.makeKey()
+                translator?.focusInput(selectAll: true)
+            } else {
+                closePanel()
+            }
+            return
+        }
+        openPanel(placement: .centerTop, keepPositionIfPinned: false, selectAll: true)
+    }
+
+    // MARK: - 划词与截图 OCR
+
+    private func performSelectionCapture(anchor: NSPoint, preCapturedContext: SelectionCaptureService.SourceContext?) {
+        ensurePanel()
+        floatingOrb?.refreshMonitoring()
+        translator?.beginCapture { [weak self] in
+            guard let self else { return }
+            let result = await SelectionCaptureService.capture(context: preCapturedContext, at: anchor)
+            guard !Task.isCancelled else { return }
+            showTranslation()
+            openPanel(placement: .nearPoint(anchor), keepPositionIfPinned: true, selectAll: false)
+            switch result {
+            case .text(let text):
+                translator?.acceptExternalText(text, explainPrivacy: !preferences.privacyNoticeShown)
+            case .empty, .protectedField:
+                translator?.showTransientNotice("未检测到选区")
+            case .manualPasteRequired:
+                translator?.showTransientNotice("请重新划词或手动粘贴")
+            case .permissionDenied:
+                translator?.showTransientNotice("需要辅助功能", permission: .accessibility)
+            }
+        }
+    }
+
+    private func performScreenshotCapture() {
+        ensurePanel()
+        guard let translator, let panelController else { return }
+        guard PermissionManager.screenRecording else {
+            showTranslation()
+            translator.showTransientNotice("需要屏幕录制", permission: .screenRecording)
+            openPanel(placement: .centerTop, keepPositionIfPinned: true, selectAll: false)
+            return
+        }
+        floatingOrb?.hide()
+        translator.beginCapture { [weak self] in
+            guard let self else { return }
+            panelController.suspendForScreenshot()
+            var point = NSEvent.mouseLocation
+            let outcome = await screenshotService.capture { [weak self] in
+                guard !Task.isCancelled, let self else { return }
+                point = NSEvent.mouseLocation
+                self.showTranslation()
+                translator.showRecognitionProgress()
+                self.openPanel(placement: .nearPoint(point), keepPositionIfPinned: true, selectAll: false)
+            }
+            guard !Task.isCancelled else { return }
+            if case .cancelled = outcome {
+                panelController.resumeAfterCancellation()
+                return
+            }
+            if case .failed = outcome {
+                showTranslation()
+                openPanel(placement: .nearPoint(point), keepPositionIfPinned: true, selectAll: false)
+                translator.showTransientNotice("截图失败")
+            } else if case .text(let text) = outcome {
+                translator.acceptExternalText(text, explainPrivacy: !preferences.privacyNoticeShown)
+            } else {
+                translator.showTransientNotice("未识别到文字")
+            }
+        }
+    }
+
+    // MARK: - 浮窗管理
+
+    private func ensurePanel() {
+        guard panelController == nil else { return }
+        let translator = TranslationViewController(client: client ?? TranslationClient(), preferences: preferences)
+        translator.ensureCredentialsLoaded = { [weak self] in
+            await self?.awaitCredentialsLoaded()
+        }
+        translator.onSettings = { [weak self] in self?.showSettings(.triggers) }
+        translator.onShortcutSettings = { [weak self] in self?.showSettings(.triggers) }
+        translator.onServiceSettings = { [weak self] in self?.showSettings(.services) }
+        translator.onOpenPermission = { [weak self] kind in
+            switch kind {
+            case .accessibility: PermissionManager.openAccessibility()
+            case .screenRecording: PermissionManager.openScreenRecording()
+            }
+            self?.floatingOrb?.refreshMonitoring()
+        }
+        translator.onTogglePin = { [weak self] in
+            guard let self, let panelController = self.panelController else { return }
+            panelController.isPinned.toggle()
+        }
+        translator.onScreenshot = { [weak self] in self?.performScreenshotCapture() }
         translator.onQuit = { NSApplication.shared.terminate(nil) }
-        translator.onClose = { [weak self] in self?.closePopover() }
-        // 弹窗高度下限保持 480，译文超出时按需长高，避免输入清空结果时窗口抖动。
+        translator.onClose = { [weak self] in self?.closePanel() }
         translator.onPreferredHeightChange = { [weak self] height in
             guard let self else { return }
-            translationHeight = max(480, ceil(height))
-            applyPopoverSize(translationHeight)
+            self.translationHeight = ceil(height)
+            if self.pages?.current === self.translator {
+                self.panelController?.updateHeight(self.translationHeight)
+            }
         }
         self.translator = translator
+
         let store = credentialStore ?? CredentialStore()
         credentialStore = store
         let editor = CredentialsViewController(store: store)
         credentialEditor = editor
-        guard let hotKey else { return }
-        let settings = SettingsViewController(hotKey: hotKey, credentialsController: editor)
+
+        let manager = hotKeyManager ?? HotKeyManager { [weak self] action in self?.handleHotKey(action) }
+        hotKeyManager = manager
+        let settings = SettingsViewController(hotKeyManager: manager, preferences: preferences, credentialsController: editor)
         settings.onBack = { [weak self] in self?.showTranslation() }
         settings.onShortcutChanged = { [weak self] in self?.refreshShortcutStatus() }
+        settings.onPreferencesChanged = { [weak self] in self?.floatingOrb?.refreshMonitoring() }
         editor.onRetryLoad = { [weak self] in self?.loadCredentials() }
         editor.onSaved = { [weak self] value in
             guard let self else { return }
@@ -118,17 +311,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self.translator?.updateCredentials(value)
         }
         self.settings = settings
-        let pages = PopoverPages()
+
+        let pages = PanelPages()
         pages.display(translator)
         self.pages = pages
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.delegate = self
-        popover.animates = false
-        popover.contentSize = NSSize(width: 420, height: 480)
-        popover.contentViewController = pages
-        self.popover = popover
+
+        let controller = FloatingPanelController(contentViewController: pages, preferences: preferences)
+        controller.onPinChanged = { [weak self] pinned in
+            self?.translator?.isPinned = pinned
+        }
+        controller.onMaxHeightChange = { [weak translator] height in translator?.maxPanelHeight = height }
+        controller.onResignKey = { [weak settings] in settings?.stopRecording() }
+        controller.onDidClose = { [weak self] in
+            self?.settings?.stopInteractions()
+            self?.translator?.pauseTimersOnHide()
+        }
+        controller.onKeyEquivalent = { [weak self] event in
+            guard let self else { return false }
+            if self.pages?.current === self.translator {
+                return self.translator?.handlePanelKeyEquivalent(event) ?? false
+            }
+            return false
+        }
+        controller.onEscape = { [weak self] in
+            guard let self else { return }
+            if self.pages?.current === self.settings {
+                self.settings?.handleEscape()
+            } else {
+                self.translator?.handleEscape()
+            }
+        }
+        panelController = controller
+        translator.maxPanelHeight = controller.currentMaxHeight
+        translationHeight = ceil(translator.currentPreferredHeight)
         refreshShortcutStatus()
+    }
+
+    private func openPanel(placement: PanelPlacement, keepPositionIfPinned: Bool, selectAll: Bool) {
+        ensurePanel()
+        guard let panelController else { return }
+        if selectAll, pages?.current === settings, let translator {
+            settings?.stopInteractions()
+            pages?.display(translator)
+        }
+        floatingOrb?.refreshMonitoring()
+        refreshShortcutStatus()
+        translator?.maxPanelHeight = panelController.maxHeight(for: placement, keepPositionIfPinned: keepPositionIfPinned)
+        let height = pages?.current === settings ? 460 : translationHeight
+        panelController.show(placement: placement, height: height, keepPositionIfPinned: keepPositionIfPinned)
+        if pages?.current === settings {
+            settings?.refreshAll()
+            settings?.focusFirstField()
+        } else if selectAll {
+            translator?.focusInput(selectAll: true)
+        } else {
+            translator?.restoreFocus()
+        }
+        if pages?.current === settings, credentials == nil, loadTask == nil { loadCredentials() }
+    }
+
+    private func closePanel() {
+        panelController?.close()
+    }
+
+    private func showSettings(_ tab: SettingsViewController.Tab) {
+        guard let settings else { return }
+        translator?.saveEditorSelection()
+        translator?.pauseTimersOnHide()
+        if credentials == nil, loadTask == nil { loadCredentials() }
+        pages?.display(settings)
+        settings.showTab(tab)
+        panelController?.updateHeight(460, animated: true)
+        settings.focusFirstField()
+    }
+
+    private func showTranslation() {
+        settings?.stopInteractions()
+        guard let translator else { return }
+        pages?.display(translator)
+        panelController?.updateHeight(translationHeight, animated: true)
+        translator.restoreFocus()
+    }
+
+    private func refreshShortcutStatus() {
+        guard let hotKeyManager else { return }
+        let toggle = hotKeyManager.toggleDisplayName
+        let selection = hotKeyManager.shortcut(for: .translateSelection).displayName
+        let ocr = hotKeyManager.shortcut(for: .translateScreenshot).displayName
+        statusItem?.button?.toolTip = "蛋蛋翻译 · \(toggle) 唤起 · \(selection) 划词 · \(ocr) 截图"
+        translator?.updateShortcut(displayName: toggle, hasConflict: hotKeyManager.hasConflict, screenshotShortcut: ocr)
+    }
+
+    private func awaitCredentialsLoaded() async {
+        if credentials != nil { return }
+        if loadTask == nil { loadCredentials() }
+        await loadTask?.value
     }
 
     private func loadCredentials() {
@@ -148,31 +425,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.loadTask = nil
                 self.translator?.setCredentialsLoading(false)
                 self.credentialEditor?.showLoadError(error.localizedDescription)
-                self.showSettings()
-                self.settings?.showServices()
             }
         }
-    }
-
-    private func showSettings() {
-        guard let settings else { return }
-        if let credentials { credentialEditor?.updateCredentials(credentials) }
-        pages?.display(settings)
-        applyPopoverSize(480)
-        settings.focusFirstField()
-    }
-
-    private func showTranslation() {
-        settings?.stopInteractions()
-        guard let translator else { return }
-        pages?.display(translator)
-        applyPopoverSize(translationHeight)
-        translator.focusInput()
-    }
-
-    private func applyPopoverSize(_ height: CGFloat) {
-        let size = NSSize(width: 420, height: height)
-        if popover?.contentSize != size { popover?.contentSize = size }
     }
 
     private func createMenus() {
@@ -199,11 +453,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 }
 
 @MainActor
-private final class PopoverPages: NSViewController {
+private final class PanelPages: NSViewController {
     private(set) var current: NSViewController?
 
     override func loadView() {
-        view = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 480))
+        view = NSView(frame: NSRect(x: 0, y: 0, width: FloatingPanelLayout.panelWidth, height: 268))
     }
 
     func display(_ controller: NSViewController) {

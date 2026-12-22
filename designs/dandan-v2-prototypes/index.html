@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>蛋蛋翻译 V2 · 无界行笺交互原型</title>
+  <link rel="icon" href="brand-icon.png" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="wb-header">
+    <div class="wb-brand">
+      <img src="brand-icon.png" alt="蛋蛋翻译" />
+      <div>
+        <h1>蛋蛋翻译 V2 · 无界行笺</h1>
+        <p>离线演练 · 翻译、权限和服务均为模拟，请勿输入真实密钥</p>
+      </div>
+    </div>
+
+    <div class="wb-controls">
+      <label class="bar-tip">模拟环境
+        <select id="scenario">
+          <option value="normal">正常</option>
+          <option value="dict">词库不可用</option>
+          <option value="service">服务未配置</option>
+          <option value="failure">请求失败</option>
+          <option value="permission">缺少权限</option>
+          <option value="capture">截图失败</option>
+        </select>
+      </label>
+      <div class="seg-group" role="group" aria-label="模式">
+        <button class="seg-btn active" data-mode="preview">双色预览</button>
+        <button class="seg-btn" data-mode="sandbox">桌面实景（划词 / 截图）</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="scene-bar" id="scene-bar">
+    <div class="pill-row">
+      <button class="scene-pill active" data-scene="word">离线查词</button>
+      <button class="scene-pill" data-scene="dual">机翻 + AI</button>
+      <button class="scene-pill" data-scene="long">长双译文</button>
+      <button class="scene-pill" data-scene="pdf">PDF 断行</button>
+      <button class="scene-pill" data-scene="mixed">混合方向</button>
+      <button class="scene-pill" data-scene="empty">空态</button>
+      <button class="scene-pill" data-scene="settings-general">设置 · 常规</button>
+      <button class="scene-pill" data-scene="settings-hotkeys">设置 · 快捷键</button>
+      <button class="scene-pill" data-scene="settings-services">设置 · 服务</button>
+    </div>
+    <span class="bar-tip">试试 <code>cache</code> / <code>gave</code> · 浏览器占用的快捷键可用按钮代替</span>
+  </section>
+
+  <!-- 模式 1：浅色 + 深色同屏精细审阅 -->
+  <main id="preview-stage" class="preview-stage">
+    <section class="preview-col">
+      <div class="col-label">浅色模式</div>
+      <div id="host-light"></div>
+    </section>
+    <section class="preview-col">
+      <div class="col-label">深色模式</div>
+      <div id="host-dark"></div>
+    </section>
+  </main>
+
+  <!-- 模式 2：模拟 macOS 桌面演练 -->
+  <section id="sandbox-stage" class="sandbox-stage" hidden>
+    <div class="sandbox-bar">
+      <label class="inline-toggle">
+        <input type="checkbox" id="sb-float-toggle" />
+        <span>鼠标划词浮标（默认关）</span>
+      </label>
+      <div class="sandbox-btns">
+        <button class="sb-btn" id="sb-theme">切换深色浮窗</button>
+        <button class="sb-btn" id="sb-selection">划词 <code>⌥⇧D</code></button>
+        <button class="sb-btn primary" id="sb-ocr">截图 <code>⌥⇧S</code></button>
+        <button class="sb-btn" id="sb-toggle">唤起 / 收起 <code>⌥⇧T</code></button>
+      </div>
+    </div>
+
+    <p class="bar-tip">拖选文字后点「划词」，或框选右侧图片文字。正式版在本机取词和识别，必要时将文字发给阿里云机翻，不上传图片。</p>
+    <div class="mock-desktop" id="mock-desktop">
+      <div class="mock-menubar">
+        <div class="mb-left"><span></span><strong>Safari</strong><span>文件</span><span>编辑</span></div>
+        <div class="mb-right">
+          <button class="mb-egg" id="mb-egg" title="点击菜单栏图标"><img src="brand-icon.png" alt="蛋蛋" /></button>
+          <span>周一 16:30</span>
+        </div>
+      </div>
+
+      <div class="desktop-grid">
+        <div class="mock-win" id="mock-browser">
+          <div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span>Safari（拖选英文可测划词）</span></div>
+          <div class="doc-body" id="selectable-doc">
+            <h3>Structured Concurrency</h3>
+            <p>A <span class="hl">pragmatic</span> approach avoids blocking the main thread while keeping state transitions <span class="hl">resilient</span> and predictable.</p>
+            <p>When reading an <span class="hl">ephemeral</span> cache entry from SQLite, reuse a read-only connection inside an actor.</p>
+          </div>
+        </div>
+
+        <div class="right-col">
+          <div class="mock-win dark" id="mock-ide">
+            <div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span>Xcode（排除应用：不弹浮标，可用 ⌥⇧D）</span></div>
+            <pre class="code-body"><code>func captureSelection() async -> String? {
+    await readAccessibilityOrClipboard()
+}</code></pre>
+          </div>
+
+          <div class="mock-win" id="mock-ocr">
+            <div class="win-bar"><span class="dots"><i></i><i></i><i></i></span><span>图片文字（点右上「截图 ⌥⇧S」框选）</span></div>
+            <div class="scan-body">
+              <div class="scan-tag">IMG</div>
+              <p>Apple Vision runs text recognition</p>
+              <p>entirely on-device using the Neural En-</p>
+              <p>gine, delivering fast bilingual OCR</p>
+              <p>with zero API cost.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <button class="selection-orb" id="selection-orb" hidden title="翻译"><img src="brand-icon.png" alt="翻译" /></button>
+      <div class="sandbox-panel-wrap" id="sandbox-panel-wrap" hidden></div>
+
+      <div class="ocr-overlay" id="ocr-overlay" hidden>
+        <div class="ocr-hint">拖动框选 · Esc 取消</div>
+        <div class="ocr-rect" id="ocr-rect" hidden></div>
+      </div>
+
+    </div>
+  </section>
+</body>
+</html>

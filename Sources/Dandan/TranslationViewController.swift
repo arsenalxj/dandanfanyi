@@ -19,239 +19,481 @@ internal func translationTarget(for text: String) -> TargetLanguage {
 
 @MainActor
 final class TranslationViewController: NSViewController, NSTextViewDelegate {
+    enum PermissionKind: Equatable { case accessibility, screenRecording }
+
     var onSettings: (() -> Void)?
+    var onShortcutSettings: (() -> Void)?
+    var onServiceSettings: (() -> Void)?
+    var onOpenPermission: ((PermissionKind) -> Void)?
+    var onTogglePin: (() -> Void)?
+    var onScreenshot: (() -> Void)?
     var onQuit: (() -> Void)?
     var onClose: (() -> Void)?
-    var onShortcutSettings: (() -> Void)?
+    var onPreferredHeightChange: ((CGFloat) -> Void)?
+    var ensureCredentialsLoaded: (() async -> Void)?
 
-    func updateShortcut(_ name: String, warning: String?) {
-        shortcutButton.title = "\(name)\(warning == nil ? " 打开" : " · 不可用，点击查看")"
-        if warning?.contains("占用") == true { shortcutButton.title = "\(name) · 已被占用，点击修改" }
-        shortcutButton.contentTintColor = warning == nil ? AppColors.secondaryText : AppColors.warning
-        shortcutButton.toolTip = warning ?? "修改全局快捷键"
-    }
-
-    let sourceTextView: NSTextView = TranslationTextView(placeholder: "输入中文或英文，自动识别互译")
+    let sourceTextView: TranslationTextView = TranslationTextView(placeholder: "输入原文", editable: true)
     private(set) var requestTask: Task<Void, Never>?
+    private(set) var instantLookupTask: Task<Void, Never>?
+    private(set) var captureTask: Task<Void, Never>?
+    private var captureStatus = ""
+    private(set) var session = TranslationSession()
+    private(set) var history = SessionHistory()
+    private(set) var currentPreferredHeight: CGFloat = 268
+
     var primaryResultText: String { primaryPane.textView.string }
     var qwenResultText: String { qwenPane.textView.string }
-    var primaryErrorText: String { primaryPane.errorLabel.stringValue }
-    var qwenErrorText: String { qwenPane.errorLabel.stringValue }
-    var primarySourceText: String { primaryPane.sourceLabel.stringValue }
-    var qwenSourceText: String { qwenPane.sourceLabel.stringValue }
-    var settingsEnabled: Bool { settingsButton.isEnabled }
+    var primarySourceText: String { session.primary?.source.rawValue ?? "" }
+    var qwenSourceText: String { session.ai?.source.rawValue ?? "" }
     var statusText: String { statusLabel.stringValue }
+    var settingsEnabled: Bool { settingsButton.isEnabled }
+    var maxPanelHeight: CGFloat = 680 {
+        didSet {
+            if abs(maxPanelHeight - oldValue) > 0.5, isViewLoaded { updateLayoutHeights() }
+        }
+    }
 
-    private enum Service {
-        case alibaba, qwen
+    var isPinned = false {
+        didSet {
+            pinButton?.activeState = isPinned
+            pinButton?.setSymbol(isPinned ? "pin.fill" : "pin")
+            pinButton?.toolTip = isPinned ? "取消置顶 ⌘P" : "置顶 ⌘P"
+        }
+    }
+
+    private enum Service { case alibaba, qwen }
+    private enum RecoveryAction: Equatable {
+        case machineOnly(UUID)
+        case openServices
+        case openPermission(PermissionKind)
     }
 
     private let client: TranslationClient
+    private let preferences: AppPreferences
     private let dictionaryLookup: @Sendable (String) async -> DictionaryLookupResult
-    private var isLookingUp = false
-    private var dictionaryUnavailable = false
+    private let instantDelayMs: UInt64
     private var credentials: APICredentials
     private var credentialsReady: Bool
     private var credentialsLoading = false
-    private var isBusy = false
+    private var isComposing = false
+    private var isMergingLines = false
+    private var replacingExternalVersion: UUID?
     private var activeService: Service?
-    /// 内容高度变化时回调，参数为翻译页完整内容高度，由 AppDelegate 调整弹窗尺寸。
-    var onPreferredHeightChange: ((CGFloat) -> Void)?
-    private var resultsStack: NSStackView!
-    private var qwenSeparator: NSBox!
-    private let primaryPane = TranslationResultPane(source: "翻译结果", placeholder: "短词查释义，长句看译文", identifier: "primaryResult")
-    private let qwenPane = TranslationResultPane(source: "Qwen-MT-Flash", placeholder: "AI 翻译结果 · 仅点击调用", identifier: "qwenResult")
-    private let primaryButton = NSButton(title: "翻译", target: nil, action: nil)
-    private let qwenButton = NSButton(title: "AI 翻译", target: nil, action: nil)
-    private let machineOnlyButton = NSButton(title: "使用机器翻译", target: nil, action: nil)
-    private var dictionaryRecoveryRow: NSStackView!
-    private let settingsButton = NSButton(title: "设置", target: nil, action: nil)
-    private let quitButton = NSButton(title: "退出", target: nil, action: nil)
-    private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
-    private let statusLabel = NSTextField(labelWithString: "")
-    private let shortcutButton = NSButton(title: "快捷键", target: nil, action: nil)
+    private var activeRequestID: UUID?
+    private var statusMessage = ""
+    private var detailedError = ""
+    private var recovery: RecoveryAction?
 
-    init(client: TranslationClient = TranslationClient(), credentials: APICredentials = APICredentials(),
-         credentialsReady: Bool = false,
-         dictionaryLookup: @escaping @Sendable (String) async -> DictionaryLookupResult = LocalDictionary.lookup) {
+    private var sourceScroll: NSScrollView!
+    private var sourceScrollHeight: NSLayoutConstraint!
+    private var errorBannerWrap: NSView!
+    private let errorText = TranslationTextView(placeholder: "", editable: false)
+    private var errorScrollHeight: NSLayoutConstraint!
+    private var awaitingConfirmation: Bool { session.needsExternalConfirmation && !preferences.privacyNoticeShown }
+    private var primaryHeightConstraint: NSLayoutConstraint!
+    private var qwenHeightConstraint: NSLayoutConstraint!
+    private var qwenSeparator: NSView!
+
+    private let primaryPane: TranslationResultPane
+    private let qwenPane: TranslationResultPane
+    private var histPrevButton: IconButton!
+    private var histNextButton: IconButton!
+    private var pinButton: IconButton!
+    private var ocrButton: IconButton!
+    private var settingsButton: IconButton!
+    private let dirPill = PillButton(title: "英 → 中")
+    private let mergeButton = MicroPillButton(title: "合行")
+    private var clearButton: IconButton!
+    private let primaryButton = NSButton(title: "翻译  ↩", target: nil, action: nil)
+    private let qwenButton = NSButton(title: "AI  ⌘⇧↩", target: nil, action: nil)
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let statusActionButton = MicroPillButton(title: "")
+    private let shortcutButton = NSButton(title: "⌥⇧T", target: nil, action: nil)
+    private let quitButton = NSButton(title: "退出", target: nil, action: nil)
+
+    init(
+        client: TranslationClient = TranslationClient(),
+        preferences: AppPreferences = AppPreferences(),
+        credentials: APICredentials = APICredentials(),
+        credentialsReady: Bool = false,
+        instantDelayMs: UInt64 = 180,
+        pasteboard: NSPasteboard = .general,
+        dictionaryLookup: @escaping @Sendable (String) async -> DictionaryLookupResult = LocalDictionary.lookup
+    ) {
+        primaryPane = TranslationResultPane(ai: false, pasteboard: pasteboard)
+        qwenPane = TranslationResultPane(ai: true, pasteboard: pasteboard)
         self.client = client
+        self.preferences = preferences
         self.credentials = credentials
         self.credentialsReady = credentialsReady
+        self.instantDelayMs = instantDelayMs
         self.dictionaryLookup = dictionaryLookup
         super.init(nibName: nil, bundle: nil)
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("蛋蛋翻译使用代码创建界面")
-    }
+    required init?(coder: NSCoder) { fatalError("仅支持代码初始化") }
 
     override func loadView() {
-        view = GlassStyle.background()
-        preferredContentSize = NSSize(width: 420, height: 480)
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 0
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+        view = Style.background()
+        preferredContentSize = NSSize(width: FloatingPanelLayout.panelWidth, height: 340)
+
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 0
+        root.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(root)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10)
+            root.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            root.topAnchor.constraint(equalTo: view.topAnchor),
+            root.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
-        let icon = NSImageView()
-        if let url = AppResources.bundle?.url(forResource: "BrandIcon", withExtension: "png") {
-            icon.image = NSImage(contentsOf: url)
-        }
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        icon.wantsLayer = true
-        icon.layer?.cornerRadius = 6
-        icon.layer?.masksToBounds = true
-        icon.setAccessibilityElement(false)
-        icon.widthAnchor.constraint(equalToConstant: 26).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        let title = label("蛋蛋翻译", size: 13, color: AppColors.text)
+        // 1. 顶栏（34pt）
+        let icon = Style.brandIcon(size: 18)
+        let title = NSTextField(labelWithString: "蛋蛋翻译")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
-        configure(settingsButton, identifier: "settings", action: #selector(showSettings(_:)))
-        let header = row([icon, title, NSView(), settingsButton])
-        append(header, to: stack)
-        header.heightAnchor.constraint(equalToConstant: 30).isActive = true
-        stack.setCustomSpacing(10, after: header)
+        title.textColor = AppColors.text
+        title.setContentHuggingPriority(.required, for: .horizontal)
+        let topbarSpacer = NSView()
+        topbarSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
 
-        configureTextView(sourceTextView, editable: true)
+        histPrevButton = Style.iconButton(symbol: "chevron.left", toolTip: "上一条 ⌘[", identifier: "historyPrev", target: self, action: #selector(stepBack))
+        histNextButton = Style.iconButton(symbol: "chevron.right", toolTip: "下一条 ⌘]", identifier: "historyNext", target: self, action: #selector(stepForward))
+        pinButton = Style.iconButton(symbol: isPinned ? "pin.fill" : "pin", toolTip: "置顶 ⌘P", identifier: "pinPanel", target: self, action: #selector(togglePin))
+        pinButton.activeState = isPinned
+        ocrButton = Style.iconButton(symbol: "viewfinder", toolTip: "截图", identifier: "screenshotOCR", target: self, action: #selector(triggerScreenshot))
+        settingsButton = Style.iconButton(symbol: "gearshape", toolTip: "设置", identifier: "settings", target: self, action: #selector(openSettings))
+
+        let topbar = paddedRow([icon, title, topbarSpacer, histPrevButton, histNextButton, pinButton, ocrButton, settingsButton],
+                               leading: 16, trailing: 12, spacing: 4)
+        topbar.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        append(topbar, to: root)
+        append(Style.separator(), to: root)
+
+        // 2. 输入区（无外框，默认两行 47pt，最高 124pt）
         sourceTextView.delegate = self
         sourceTextView.setAccessibilityIdentifier("sourceText")
         sourceTextView.setAccessibilityLabel("原文")
-        sourceTextView.minSize = NSSize(width: 0, height: 76)
-        sourceTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        sourceTextView.isVerticallyResizable = true
-        sourceTextView.autoresizingMask = [.width]
-        let source = sourceTextView as! TranslationTextView
-        source.onCommandReturn = { [weak self] in self?.translatePrimary(nil) }
-        source.onClose = { [weak self] in self?.escape() }
-        let sourceScroll = scrollView(document: sourceTextView)
-        let sourceCard = GlassStyle.card(containing: sourceScroll, inset: 10)
-        append(sourceCard, to: stack)
-        sourceCard.heightAnchor.constraint(equalToConstant: 96).isActive = true
-        stack.setCustomSpacing(10, after: sourceCard)
+        sourceTextView.onComposition = { [weak self] composing in
+            self?.handleComposition(composing)
+        }
+        sourceTextView.onSubmit = { [weak self] in
+            self?.translatePrimary(nil)
+        }
+        sourceTextView.handleKey = { [weak self] event in
+            self?.handlePanelKeyEquivalent(event) ?? false
+        }
+        sourceScroll = sourceTextView.makeScroll()
+        sourceScroll.translatesAutoresizingMaskIntoConstraints = false
+        sourceScrollHeight = sourceScroll.heightAnchor.constraint(equalToConstant: 47)
+        sourceScrollHeight.isActive = true
 
-        configure(primaryButton, identifier: "primaryTranslate", action: #selector(translatePrimary(_:)))
-        primaryButton.title = "翻译  ⌘↩"
-        GlassStyle.button(primaryButton, primary: true)
-        primaryButton.toolTip = "英文短词优先查 ECDICT 离线词库，未收录时机翻；中文和句子直接机翻 · ⌘↩"
-        configure(qwenButton, identifier: "qwenTranslate", action: #selector(translateWithQwen(_:)))
-        GlassStyle.button(qwenButton)
-        qwenButton.toolTip = "Qwen-MT-Flash · 仅点击调用"
-        let actions = row([primaryButton, qwenButton, NSView()])
-        actions.spacing = 8
-        append(actions, to: stack)
-        actions.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        dirPill.target = self
+        dirPill.action = #selector(flipDirection)
+        dirPill.toolTip = "翻转方向 ⌘L"
+        dirPill.setAccessibilityIdentifier("directionToggle")
+
+        mergeButton.target = self
+        mergeButton.action = #selector(mergeSourceLines)
+        mergeButton.setAccessibilityIdentifier("mergeLines")
+        clearButton = Style.iconButton(symbol: "xmark", toolTip: "清空", identifier: "clearSource", target: self, action: #selector(clearSource))
+
+        let sourceTools = horizontal([dirPill, NSView(), mergeButton, clearButton], spacing: 6)
+        sourceTools.heightAnchor.constraint(equalToConstant: 24).isActive = true
+
+        let sourceContainer = NSStackView(views: [sourceScroll, sourceTools])
+        sourceContainer.orientation = .vertical
+        sourceContainer.alignment = .leading
+        sourceContainer.spacing = 8
+        sourceContainer.edgeInsets = NSEdgeInsets(top: 13, left: 16, bottom: 10, right: 16)
+        sourceScroll.widthAnchor.constraint(equalTo: sourceContainer.widthAnchor, constant: -32).isActive = true
+        sourceTools.widthAnchor.constraint(equalTo: sourceContainer.widthAnchor, constant: -32).isActive = true
+        append(sourceContainer, to: root)
+        append(Style.separator(), to: root)
+
+        // 3. 动作条（42pt）
+        primaryButton.target = self
+        primaryButton.action = #selector(translatePrimary(_:))
+        primaryButton.setAccessibilityIdentifier("primaryTranslate")
+        Style.button(primaryButton, primary: true)
+
+        qwenButton.target = self
+        qwenButton.action = #selector(translateWithQwen(_:))
+        qwenButton.setAccessibilityIdentifier("qwenTranslate")
+        Style.button(qwenButton, primary: false)
+
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = AppColors.secondaryText
-        configure(cancelButton, identifier: "cancelTranslation", action: #selector(cancelRequest(_:)))
-        let statusRow = row([statusLabel, NSView(), cancelButton])
-        append(statusRow, to: stack)
-        statusRow.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        stack.setCustomSpacing(6, after: statusRow)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusLabel.setAccessibilityIdentifier("statusText")
 
-        configure(machineOnlyButton, identifier: "machineOnly", action: #selector(translateMachineOnly(_:)))
-        dictionaryRecoveryRow = row([machineOnlyButton, NSView()])
-        dictionaryRecoveryRow.isHidden = true
-        append(dictionaryRecoveryRow, to: stack)
-        stack.setCustomSpacing(6, after: dictionaryRecoveryRow)
+        statusActionButton.target = self
+        statusActionButton.action = #selector(handleStatusAction)
+        statusActionButton.setAccessibilityIdentifier("statusAction")
+        statusActionButton.isHidden = true
 
+        let actionBar = paddedRow([primaryButton, qwenButton, NSView(), statusLabel, statusActionButton],
+                                  leading: 16, trailing: 16, spacing: 7)
+        actionBar.heightAnchor.constraint(equalToConstant: 42).isActive = true
+        append(actionBar, to: root)
+        append(Style.separator(), to: root)
 
-        let results = NSStackView()
-        results.orientation = .vertical
-        results.alignment = .leading
-        results.spacing = 8
-        append(primaryPane, to: results)
-        qwenSeparator = separator()
-        append(qwenSeparator, to: results)
-        append(qwenPane, to: results)
-        // 面板高度由内容决定，剩余空间由吸底占位视图吸收。
-        let resultsSpacer = NSView()
-        resultsSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .vertical)
-        append(resultsSpacer, to: results)
-        results.setContentHuggingPriority(.defaultLow, for: .vertical)
-        results.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        resultsStack = results
-        let resultsCard = GlassStyle.card(containing: results)
-        append(resultsCard, to: stack)
-        stack.setCustomSpacing(8, after: resultsCard)
-        for pane in [primaryPane, qwenPane] {
-            pane.textView.onClose = { [weak self] in self?.escape() }
-        }
-        primaryPane.onContentHeightChange = { [weak self] in self?.updatePreferredHeight() }
-        qwenPane.onContentHeightChange = { [weak self] in
-            self?.refreshQwenVisibility()
-            self?.updatePreferredHeight()
-        }
-        refreshQwenVisibility()
+        errorText.font = .systemFont(ofSize: 11.5)
+        errorText.setAccessibilityIdentifier("detailedErrorBanner")
+        let errorScroll = errorText.makeScroll()
+        errorScroll.scrollerStyle = .overlay
+        errorScrollHeight = errorScroll.heightAnchor.constraint(equalToConstant: 0)
+        errorScrollHeight.isActive = true
+        let banner = NSStackView(views: [errorScroll])
+        banner.orientation = .vertical
+        banner.alignment = .leading
+        banner.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
+        errorScroll.widthAnchor.constraint(equalTo: banner.widthAnchor, constant: -32).isActive = true
+        errorBannerWrap = banner
+        errorBannerWrap.isHidden = true
+        append(errorBannerWrap, to: root)
 
-        configure(quitButton, identifier: "quit", action: #selector(quit(_:)))
-        quitButton.font = .systemFont(ofSize: 12)
+        // 4. 结果区（流式无卡片，两栏独立滚动）
+        primaryPane.translatesAutoresizingMaskIntoConstraints = false
+        qwenPane.translatesAutoresizingMaskIntoConstraints = false
+        primaryPane.textView.handleKey = { [weak self] event in self?.handlePanelKeyEquivalent(event) ?? false }
+        qwenPane.textView.handleKey = { [weak self] event in self?.handlePanelKeyEquivalent(event) ?? false }
+
+        primaryHeightConstraint = primaryPane.heightAnchor.constraint(equalToConstant: 72)
+        primaryHeightConstraint.isActive = true
+        qwenHeightConstraint = qwenPane.heightAnchor.constraint(equalToConstant: 0)
+        qwenHeightConstraint.isActive = true
+
+        append(primaryPane, to: root)
+        qwenSeparator = Style.separator()
+        append(qwenSeparator, to: root)
+        append(qwenPane, to: root)
+
+        let flexSpacer = NSView()
+        flexSpacer.setContentHuggingPriority(.init(1), for: .vertical)
+        flexSpacer.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        append(flexSpacer, to: root)
+
+        // 5. 底栏（30pt）
+        append(Style.separator(), to: root)
+        shortcutButton.isBordered = false
+        shortcutButton.font = .systemFont(ofSize: 11, weight: .regular)
+        shortcutButton.contentTintColor = AppColors.secondaryText
         shortcutButton.target = self
         shortcutButton.action = #selector(openShortcutSettings)
-        shortcutButton.isBordered = false
-        shortcutButton.font = .systemFont(ofSize: 10)
         shortcutButton.setAccessibilityIdentifier("shortcutHint")
-        let footer = row([shortcutButton, label("Enter 换行", size: 10, color: AppColors.secondaryText), NSView(), quitButton])
-        append(footer, to: stack)
-        footer.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        refreshControls()
+        shortcutButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 18).isActive = true
+
+        quitButton.isBordered = false
+        quitButton.font = .systemFont(ofSize: 11)
+        quitButton.contentTintColor = AppColors.secondaryText
+        quitButton.target = self
+        quitButton.action = #selector(quit(_:))
+        quitButton.setAccessibilityIdentifier("quit")
+        quitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 18).isActive = true
+
+        let footer = paddedRow([shortcutButton, NSView(), quitButton], leading: 16, trailing: 16, spacing: 8)
+        footer.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        append(footer, to: root)
+
+        refreshUI()
     }
 
-    @objc private func openShortcutSettings(_ sender: Any?) {
-        guard !isBusy, !credentialsLoading else { return }
-        onShortcutSettings?()
+    // MARK: - 外部状态同步
+
+    func updateShortcut(displayName: String, hasConflict: Bool, screenshotShortcut: String) {
+        _ = view
+        shortcutButton.title = hasConflict ? "快捷键冲突" : displayName
+        shortcutButton.contentTintColor = hasConflict ? AppColors.warning : AppColors.secondaryText
+        shortcutButton.toolTip = hasConflict ? "存在快捷键冲突，点击查看" : "修改快捷键"
+        ocrButton.toolTip = "截图 \(screenshotShortcut)"
     }
 
     func updateCredentials(_ credentials: APICredentials) {
         self.credentials = credentials
         credentialsReady = true
         credentialsLoading = false
-        refreshControls()
+        if isViewLoaded { refreshUI() }
     }
 
     func setCredentialsLoading(_ loading: Bool) {
         credentialsLoading = loading
-        refreshControls()
+        if isViewLoaded { refreshUI() }
     }
 
-    func focusInput() {
+    func focusInput(selectAll: Bool = true) {
         _ = view
         view.window?.makeFirstResponder(sourceTextView)
-        sourceTextView.selectAll(nil)
+        if selectAll {
+            sourceTextView.selectAll(nil)
+        }
+    }
+
+    func restoreFocus() {
+        _ = view
+        view.window?.makeFirstResponder(sourceTextView)
+        let length = (sourceTextView.string as NSString).length
+        let clamped = NSRange(
+            location: min(session.selection.location, length),
+            length: min(session.selection.length, max(0, length - min(session.selection.location, length)))
+        )
+        sourceTextView.setSelectedRange(clamped)
+    }
+
+    func saveEditorSelection() {
+        guard isViewLoaded else { return }
+        session.selection = sourceTextView.selectedRange()
     }
 
     func cancelTranslation() {
-        requestTask?.cancel()
-        if isViewLoaded { refreshControls() }
+        cancelPendingWork()
+        if isViewLoaded { refreshUI() }
     }
 
-    private func escape() {
-        if isBusy { cancelTranslation() }
-        else { onClose?() }
+    func pauseTimersOnHide() {
+        instantLookupTask?.cancel()
+        instantLookupTask = nil
+        primaryPane.resetFeedback()
+        qwenPane.resetFeedback()
+        if captureTask != nil { cancelTranslation() }
     }
 
-    @objc private func cancelRequest(_ sender: Any?) { cancelTranslation() }
-
-    /// AI 结果区只在本次原文下有译文或错误时出现，未调用 AI 时不占空间。
-    private func refreshQwenVisibility() {
-        let visible = !qwenPane.textView.string.isEmpty || !qwenPane.errorLabel.stringValue.isEmpty
-        qwenPane.isHidden = !visible
-        qwenSeparator.isHidden = !visible
+    // 取词、框选和识别与翻译共用取消边界，保证新输入不被迟到的外部文本覆盖。
+    func beginCapture(_ operation: @escaping @MainActor () async -> Void) {
+        cancelPendingWork()
+        saveEditorSelection()
+        statusMessage = ""
+        detailedError = ""
+        recovery = nil
+        captureTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await operation()
+            guard !Task.isCancelled, let self else { return }
+            self.captureTask = nil
+            self.captureStatus = ""
+            self.refreshUI()
+        }
+        refreshUI()
     }
 
-    /// 结果区高度随内容变化后，计算翻译页的完整目标高度并通知弹窗调整。
-    private func updatePreferredHeight() {
+    func showRecognitionProgress() {
+        captureStatus = "识别中…"
+        refreshUI()
+    }
+
+    /// 主动划词或截图 OCR 拿到文字后直接填入并触发主翻译（永不自动调用 AI）。
+    func acceptExternalText(_ text: String, explainPrivacy: Bool = false) {
         _ = view
-        let fitting = resultsStack.fittingSize.height
-        guard fitting > 0, abs(resultsStack.frame.height - fitting) > 0.5 else { return }
-        onPreferredHeightChange?(view.frame.height - resultsStack.frame.height + fitting)
+        cancelPendingWork()
+        history.beginEditing()
+        session = TranslationSession(text)
+        sourceTextView.string = text
+        sourceTextView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+        sourceTextView.scroll(.zero)
+        session.selection = sourceTextView.selectedRange()
+        session.needsExternalConfirmation = explainPrivacy
+        statusMessage = ""
+        detailedError = ""
+        recovery = nil
+        if awaitingConfirmation { refreshUI() } else { translatePrimary(nil) }
+    }
+
+    /// 展示无选区、缺权限、截图失败、空识别等轻提示，不覆盖已有草稿或置顶结果。
+    func showTransientNotice(_ message: String, permission: PermissionKind? = nil) {
+        _ = view
+        cancelPendingWork()
+        statusMessage = message
+        detailedError = ""
+        recovery = permission.map { .openPermission($0) }
+        refreshUI()
+    }
+
+    // MARK: - 键盘闭环
+
+    func handlePanelKeyEquivalent(_ event: NSEvent) -> Bool {
+        guard !isComposing, !sourceTextView.hasMarkedText() else { return false }
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+
+        if event.keyCode == 36 || event.keyCode == 76 {
+            if mods == .command {
+                translatePrimary(nil)
+                return true
+            }
+            if mods == [.command, .shift] {
+                translateWithQwen(nil)
+                return true
+            }
+        }
+        switch (event.keyCode, mods) {
+        case (8, .command): // ⌘C：未选中任何文本时直接复制有效主译文，减少手势记忆
+            if let tv = view.window?.firstResponder as? NSTextView, tv.selectedRange().length > 0 {
+                return false
+            }
+            if primaryPane.canCopy {
+                primaryPane.copyResult()
+                return true
+            }
+            return false
+        case (8, [.command, .shift]): // ⌘⇧C
+            if primaryPane.canCopy { primaryPane.copyResult() }
+            return true
+        case (8, [.command, .option]): // ⌘⌥C
+            if qwenPane.canCopy { qwenPane.copyResult() }
+            return true
+        case (37, .command): // ⌘L
+            flipDirection(nil)
+            return true
+        case (35, .command): // ⌘P
+            togglePin(nil)
+            return true
+        case (33, .command): // ⌘[
+            stepBack(nil)
+            return true
+        case (30, .command): // ⌘]
+            stepForward(nil)
+            return true
+        default:
+            return false
+        }
+    }
+
+    func handleEscape() {
+        if isComposing || sourceTextView.hasMarkedText() { return }
+        if activeService != nil || requestTask != nil || captureTask != nil {
+            cancelTranslation()
+        } else {
+            onClose?()
+        }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        handleEscape()
+    }
+
+    // MARK: - 文本输入与防抖即时查词
+
+    func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange,
+                  replacementString: String?) -> Bool {
+        // 以实际编辑范围为准；合行也是整段替换，但原文仍来自外部。
+        replacingExternalVersion = nil
+        if awaitingConfirmation, !isMergingLines, replacementString != nil,
+           affectedCharRange == NSRange(location: 0, length: session.source.utf16.count),
+           textView.undoManager?.isUndoing != true, textView.undoManager?.isRedoing != true {
+            replacingExternalVersion = session.version
+        }
+        return true
+    }
+
+    private func setExternalConfirmation(_ required: Bool) {
+        let previous = session.needsExternalConfirmation
+        sourceTextView.undoManager?.registerUndo(withTarget: self) { controller in
+            controller.setExternalConfirmation(previous)
+        }
+        session.needsExternalConfirmation = required
+        refreshUI()
     }
 
     func textDidChange(_ notification: Notification) {
@@ -259,439 +501,451 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     }
 
     func sourceTextDidChange() {
-        guard !isBusy else { return }
-        primaryPane.clear()
-        primaryPane.setSource("翻译结果")
-        dictionaryUnavailable = false
-        qwenPane.clear()
+        let text = sourceTextView.string
+        cancelPendingWork()
+        history.beginEditing()
+        statusMessage = ""
+        detailedError = ""
+        recovery = nil
+        let replaced = replacingExternalVersion == session.version && text != session.source
+        replacingExternalVersion = nil
+        if replaced { setExternalConfirmation(false) }
+        session = TranslationSession(text, retaining: session)
+        session.selection = sourceTextView.selectedRange()
         sourceTextView.needsDisplay = true
-        refreshControls()
+        scheduleInstantLookupIfEligible()
+        refreshUI()
     }
 
-    override func cancelOperation(_ sender: Any?) {
-        escape()
+    private func handleComposition(_ composing: Bool) {
+        isComposing = composing
+        if composing {
+            cancelPendingWork()
+        } else {
+            scheduleInstantLookupIfEligible()
+        }
     }
+
+    private func scheduleInstantLookupIfEligible() {
+        instantLookupTask?.cancel()
+        instantLookupTask = nil
+        guard !awaitingConfirmation, preferences.instantDict, !isComposing, !sourceTextView.hasMarkedText() else { return }
+        let text = session.source
+        let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard session.target == .chinese, term.count >= 2, LocalDictionary.isCandidate(text) else { return }
+        let expectedVersion = session.version
+        let delay = instantDelayMs
+
+        instantLookupTask = Task { [weak self, dictionaryLookup] in
+            if delay > 0 {
+                do { try await Task.sleep(for: .milliseconds(Int(delay))) } catch { return }
+            }
+            guard !Task.isCancelled, let self,
+                  self.session.version == expectedVersion, self.preferences.instantDict,
+                  !self.isComposing, !self.sourceTextView.hasMarkedText(),
+                  self.activeService == nil else { return }
+
+            let result = await dictionaryLookup(term)
+            guard !Task.isCancelled, self.preferences.instantDict,
+                  self.session.version == expectedVersion,
+                  self.activeService == nil else { return }
+
+            self.instantLookupTask = nil
+            switch result {
+            case .definition(let definition):
+                self.session.publish(definition, from: .dictionary)
+                self.statusMessage = ""
+                self.recovery = nil
+                self.refreshUI()
+            case .notFound:
+                // 未收录保持本地，不把即时查词当成提交，不联网。
+                break
+            case .unavailable:
+                self.statusMessage = "词库不可用"
+                self.recovery = .machineOnly(expectedVersion)
+                self.refreshUI()
+            }
+        }
+    }
+
+    // MARK: - 翻译路由
 
     @objc func translatePrimary(_ sender: Any?) {
         translate(using: .alibaba, lookupFirst: true)
     }
 
     @objc func translateWithQwen(_ sender: Any?) {
-        translate(using: .qwen)
+        translate(using: .qwen, lookupFirst: false)
     }
 
     @objc func translateMachineOnly(_ sender: Any?) {
-        guard dictionaryUnavailable else { return }
-        translate(using: .alibaba)
+        guard case let .machineOnly(version) = recovery, version == session.version else { return }
+        translate(using: .alibaba, lookupFirst: false)
     }
 
-
-    @objc private func showSettings(_ sender: Any?) {
-        guard !isBusy, !credentialsLoading else { return }
-        onSettings?()
-    }
-
-    @objc private func quit(_ sender: Any?) {
-        onQuit?()
-    }
-
-    private func translate(using service: Service, lookupFirst: Bool = false) {
+    private func translate(using service: Service, lookupFirst: Bool) {
         _ = view
-        guard !isBusy, !credentialsLoading else { return }
-        let pane = service == .alibaba ? primaryPane : qwenPane
-        let text = sourceTextView.string
-        let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else {
-            pane.setError("请输入需要翻译的原文")
-            return
-        }
-        let shouldLookup = lookupFirst && LocalDictionary.isCandidate(text)
-        let target = translationTarget(for: text)
-        let credentials = credentials
-        // 在创建 Task 前锁定，词典查询和后续机翻共享同一次提交。
-        isBusy = true
-        isLookingUp = shouldLookup
+        guard !isComposing, !sourceTextView.hasMarkedText() else { return }
+        let term = session.source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return }
+        if activeService == service { return }
+        guard !awaitingConfirmation else { return }
+
+        cancelPendingWork()
+        let expectedVersion = session.version
+        let text = session.source
+        let target = session.target
+        let shouldLookup = lookupFirst && service == .alibaba && target == .chinese && LocalDictionary.isCandidate(text)
+        let reqID = UUID()
+
+        statusMessage = ""
+        detailedError = ""
+        recovery = nil
         activeService = service
-        pane.setError(nil)
-        refreshControls()
+        activeRequestID = reqID
+        refreshUI()
+
         requestTask = Task { [weak self, client, dictionaryLookup] in
             guard let self else { return }
             defer {
-                self.isBusy = false
-                self.isLookingUp = false
-                self.activeService = nil
-                self.requestTask = nil
-                self.refreshControls()
+                if self.activeRequestID == reqID {
+                    self.activeService = nil
+                    self.activeRequestID = nil
+                    self.requestTask = nil
+                    self.refreshUI()
+                }
             }
             do {
                 try Task.checkCancellation()
                 if shouldLookup {
                     let lookup = await dictionaryLookup(term)
                     try Task.checkCancellation()
-                    self.isLookingUp = false
+                    guard self.session.version == expectedVersion, self.activeRequestID == reqID else { return }
                     switch lookup {
                     case .definition(let definition):
-                        self.dictionaryUnavailable = false
-                        pane.setSource("词典释义 · ECDICT 离线词库")
-                        pane.setResult(definition)
+                        self.session.publish(definition, from: .dictionary)
+                        self.history.record(self.session)
                         return
                     case .notFound:
-                        self.dictionaryUnavailable = false
-                        self.refreshControls()
+                        break
                     case .unavailable:
-                        self.dictionaryUnavailable = true
-                        if pane.textView.string.isEmpty { pane.setSource("ECDICT 词库不可用") }
-                        pane.setError("离线词库缺失或无法读取，请重新打包或安装蛋蛋翻译。也可以点击“使用机器翻译”。")
+                        self.statusMessage = "词库不可用"
+                        self.recovery = .machineOnly(expectedVersion)
                         return
                     }
                 }
-                let requiredCredentials = service == .alibaba
-                    ? [credentials.alibabaAccessKeyID, credentials.alibabaAccessKeySecret] : [credentials.qwenAPIKey]
-                guard self.credentialsReady,
-                      requiredCredentials.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
-                    pane.setError("缺少本服务凭据，请在设置中配置后再翻译")
+
+                // 仅在真正需要联网且凭据尚未读取完成时等待钥匙串就绪，修复首次划词/截图必失败竞态。
+                if !self.credentialsReady, let ensure = self.ensureCredentialsLoaded {
+                    await ensure()
+                    try Task.checkCancellation()
+                    guard self.session.version == expectedVersion, self.activeRequestID == reqID else { return }
+                }
+                guard !self.credentialsLoading else {
+                    self.statusMessage = "凭据读取中"
                     return
                 }
+                let creds = self.credentials
+                let hasCreds = service == .alibaba
+                    ? (!creds.alibabaAccessKeyID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && !creds.alibabaAccessKeySecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    : !creds.qwenAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+                guard self.credentialsReady, hasCreds else {
+                    self.statusMessage = service == .alibaba ? "机翻未配置" : "AI 未配置"
+                    self.recovery = .openServices
+                    return
+                }
+
                 let result: TranslationResult
                 switch service {
                 case .alibaba:
-                    result = try await client.translateWithAlibaba(text, to: target,
-                        accessKeyID: credentials.alibabaAccessKeyID, accessKeySecret: credentials.alibabaAccessKeySecret)
+                    result = try await client.translateWithAlibaba(
+                        text, to: target,
+                        accessKeyID: creds.alibabaAccessKeyID,
+                        accessKeySecret: creds.alibabaAccessKeySecret
+                    )
                 case .qwen:
-                    result = try await client.translateWithQwen(text, to: target, apiKey: credentials.qwenAPIKey)
+                    result = try await client.translateWithQwen(
+                        text, to: target, apiKey: creds.qwenAPIKey
+                    )
                 }
                 try Task.checkCancellation()
-                if service == .alibaba {
-                    self.dictionaryUnavailable = false
-                    pane.setSource("机器翻译 · 阿里云")
-                }
-                pane.setResult(result.text)
+                guard self.session.version == expectedVersion, self.activeRequestID == reqID else { return }
+                self.session.publish(result.text, from: service == .alibaba ? .machine : .ai)
+                self.history.record(self.session)
             } catch {
-                if !Task.isCancelled { pane.setError(error.localizedDescription) }
+                guard !Task.isCancelled, self.session.version == expectedVersion, self.activeRequestID == reqID else { return }
+                let desc = error.localizedDescription
+                self.statusMessage = desc.count > 16 ? "请求失败" : desc
+                self.detailedError = desc.count > 16 ? desc : ""
             }
         }
     }
 
-    private func refreshControls() {
-        sourceTextView.isEditable = !isBusy
-        primaryButton.isEnabled = !isBusy && !credentialsLoading
-        qwenButton.isEnabled = !isBusy && credentialsReady && !credentialsLoading
-        machineOnlyButton.isEnabled = !isBusy && credentialsReady && !credentialsLoading
-        if let dictionaryRecoveryRow {
-            let hidden = !dictionaryUnavailable
-            if dictionaryRecoveryRow.isHidden != hidden {
-                dictionaryRecoveryRow.isHidden = hidden
-                updatePreferredHeight()
-            }
-        }
-        settingsButton.isEnabled = !isBusy && !credentialsLoading
-        shortcutButton.isEnabled = !isBusy && !credentialsLoading
-        cancelButton.isHidden = !isBusy
-        cancelButton.isEnabled = isBusy && requestTask?.isCancelled != true
-        let direction = translationTarget(for: sourceTextView.string) == .english ? "中文 → 英文" : "英文 → 中文"
-        let state: String
-        if isBusy, requestTask?.isCancelled == true {
-            state = "正在取消…"
-        } else if isLookingUp {
-            state = "查询 ECDICT 离线词库中…"
-        } else if let activeService {
-            state = activeService == .alibaba ? "阿里云机器翻译中…" : "AI 翻译中…"
-        } else if credentialsLoading {
-            state = "正在读取凭据…"
-        } else if !credentialsReady {
-            state = "本地查词无需凭据；联网翻译请配置"
-        } else {
-            state = LocalDictionary.isCandidate(sourceTextView.string) ? "优先离线查词 · 未收录时机翻" : "按原文自动判定"
-        }
-        statusLabel.stringValue = "\(direction) · \(state)"
+    // MARK: - 工具栏与交互动作
+
+    @objc private func flipDirection(_ sender: Any?) {
+        let trimmed = session.source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isComposing else { return }
+        cancelPendingWork()
+        history.beginEditing()
+        let nextTarget: TargetLanguage = session.target == .english ? .chinese : .english
+        session = TranslationSession(session.source, lock: nextTarget, retaining: session)
+        session.selection = sourceTextView.selectedRange()
+        statusMessage = ""
+        recovery = nil
+        if awaitingConfirmation { refreshUI() } else { translatePrimary(nil) }
     }
 
-    private func configure(_ button: NSButton, identifier: String, action: Selector) {
-        button.isBordered = false
-        button.font = .systemFont(ofSize: 13)
-        button.contentTintColor = AppColors.secondaryText
-        button.target = self
-        button.action = action
-        button.setAccessibilityIdentifier(identifier)
-    }
-}
-
-@MainActor
-private final class TranslationTextView: NSTextView {
-    let placeholder: String
-    var onCommandReturn: (() -> Void)?
-    var onClose: (() -> Void)?
-
-    init(placeholder: String) {
-        self.placeholder = placeholder
-        let storage = NSTextStorage()
-        let manager = NSLayoutManager()
-        let container = NSTextContainer(containerSize: NSSize(width: 388, height: CGFloat.greatestFiniteMagnitude))
-        storage.addLayoutManager(manager)
-        manager.addTextContainer(container)
-        super.init(frame: NSRect(x: 0, y: 0, width: 388, height: 24), textContainer: container)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("蛋蛋翻译使用代码创建文本区")
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        if string.isEmpty {
-            let rect = NSRect(x: textContainerOrigin.x, y: textContainerOrigin.y,
-                              width: bounds.width - textContainerOrigin.x, height: bounds.height)
-            effectiveAppearance.performAsCurrentDrawingAppearance {
-                (placeholder as NSString).draw(in: rect, withAttributes: [
-                    .font: NSFont.systemFont(ofSize: 14), .foregroundColor: AppColors.secondaryText
-                ])
-            }
+    @objc private func mergeSourceLines(_ sender: Any?) {
+        let merged = TextNormalizer.mergeLines(sourceTextView.string)
+        guard merged != sourceTextView.string else { return }
+        let fullRange = NSRange(location: 0, length: (sourceTextView.string as NSString).length)
+        isMergingLines = true
+        defer { isMergingLines = false }
+        if sourceTextView.shouldChangeText(in: fullRange, replacementString: merged) {
+            sourceTextView.replaceCharacters(in: fullRange, with: merged)
+            sourceTextView.didChangeText()
+            sourceTextView.setSelectedRange(NSRange(location: (merged as NSString).length, length: 0))
         }
     }
 
-    private func handleCommandReturn(_ event: NSEvent) -> Bool {
-        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        guard (event.keyCode == 36 || event.keyCode == 76), modifiers == .command,
-              !hasMarkedText(), let onCommandReturn else { return false }
-        onCommandReturn()
-        return true
+    @objc private func clearSource(_ sender: Any?) {
+        cancelPendingWork()
+        history.beginEditing()
+        session = TranslationSession("")
+        sourceTextView.string = ""
+        statusMessage = ""
+        detailedError = ""
+        recovery = nil
+        refreshUI()
+        view.window?.makeFirstResponder(sourceTextView)
     }
 
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if handleCommandReturn(event) { return true }
-        return super.performKeyEquivalent(with: event)
+    @objc private func stepBack(_ sender: Any?) {
+        moveHistory(forward: false)
     }
 
-    override func keyDown(with event: NSEvent) {
-        if handleCommandReturn(event) { return }
-        if event.keyCode == 53, !hasMarkedText(), let onClose {
-            onClose()
+    @objc private func stepForward(_ sender: Any?) {
+        moveHistory(forward: true)
+    }
+
+    private func moveHistory(forward: Bool) {
+        saveEditorSelection()
+        guard let target = history.move(forward: forward, from: session) else { return }
+        cancelPendingWork()
+        session = target
+        statusMessage = ""
+        detailedError = ""
+        recovery = nil
+        sourceTextView.string = target.source
+        restoreFocus()
+        refreshUI()
+    }
+
+    @objc private func togglePin(_ sender: Any?) { onTogglePin?() }
+    @objc private func triggerScreenshot(_ sender: Any?) { onScreenshot?() }
+    @objc private func openSettings(_ sender: Any?) { saveEditorSelection(); onSettings?() }
+    @objc private func openShortcutSettings(_ sender: Any?) { saveEditorSelection(); onShortcutSettings?() }
+    @objc private func quit(_ sender: Any?) { onQuit?() }
+
+    @objc private func handleStatusAction(_ sender: Any?) {
+        if activeService != nil || captureTask != nil {
+            cancelTranslation()
             return
         }
-        super.keyDown(with: event)
-    }
-
-    override func cancelOperation(_ sender: Any?) {
-        if hasMarkedText() {
-            super.cancelOperation(sender)
-        } else {
-            onClose?()
+        if awaitingConfirmation, recovery == nil {
+            guard !isComposing, !sourceTextView.hasMarkedText(),
+                  !session.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            session.needsExternalConfirmation = false
+            preferences.privacyNoticeShown = true
+            translatePrimary(nil)
+            return
         }
-    }
-}
-
-/// 翻转坐标系的容器：保证滚动原点恒为顶部，矮内容顶部对齐，避免非翻转坐标下锚定位置随历史漂移。
-@MainActor
-private final class FlippedStackView: NSStackView {
-    override var isFlipped: Bool { true }
-}
-
-@MainActor
-private final class TranslationResultPane: NSView {
-    /// 译文区最大高度，超出后滚动查看。
-    private static let maxTextHeight: CGFloat = 240
-    let sourceLabel: NSTextField
-    let errorLabel = NSTextField(wrappingLabelWithString: "")
-    let textView: TranslationTextView
-    private let badge = NSTextField(labelWithString: "")
-    private let copyButton = NSButton(title: "复制", target: nil, action: nil)
-    private let scroll: NSScrollView
-    private let document = FlippedStackView()
-    private var textHeight: NSLayoutConstraint!
-    private var scrollHeight: NSLayoutConstraint!
-    private var layoutWidth: CGFloat = 0
-    var onContentHeightChange: (() -> Void)?
-
-    init(source: String, placeholder: String, identifier: String) {
-        sourceLabel = label(source, size: 11, color: AppColors.secondaryText)
-        textView = TranslationTextView(placeholder: placeholder)
-        scroll = scrollView(document: document)
-        super.init(frame: .zero)
-        configureTextView(textView, editable: false)
-        textView.setAccessibilityIdentifier(identifier)
-        textView.setAccessibilityLabel(source + "译文")
-        textView.isVerticallyResizable = false
-        textView.translatesAutoresizingMaskIntoConstraints = false
-        errorLabel.font = .systemFont(ofSize: 12)
-        errorLabel.textColor = AppColors.error
-        errorLabel.maximumNumberOfLines = 0
-        errorLabel.lineBreakMode = .byWordWrapping
-        errorLabel.isSelectable = true
-        errorLabel.isHidden = true
-        document.orientation = .vertical
-        document.alignment = .leading
-        document.spacing = 4
-        document.translatesAutoresizingMaskIntoConstraints = false
-        append(textView, to: document)
-        append(errorLabel, to: document)
-        textHeight = textView.heightAnchor.constraint(equalToConstant: 24)
-        textHeight.isActive = true
-        scrollHeight = scroll.heightAnchor.constraint(equalToConstant: 24)
-        scrollHeight.isActive = true
-        badge.font = .systemFont(ofSize: 10, weight: .medium)
-        badge.setContentHuggingPriority(.required, for: .horizontal)
-        copyButton.isBordered = false
-        copyButton.font = .systemFont(ofSize: 11)
-        copyButton.contentTintColor = AppColors.secondaryText
-        copyButton.target = self
-        copyButton.action = #selector(copyResult(_:))
-        copyButton.isEnabled = false
-        copyButton.setAccessibilityIdentifier(identifier == "primaryResult" ? "copyPrimaryResult" : "copyQwenResult")
-        copyButton.setAccessibilityLabel(source + "复制")
-        let header = row([badge, sourceLabel, NSView(), copyButton])
-        header.translatesAutoresizingMaskIntoConstraints = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(header)
-        addSubview(scroll)
-        NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: topAnchor),
-            header.leadingAnchor.constraint(equalTo: leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: 24),
-            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
-            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
-        ])
-        setSource(source)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("蛋蛋翻译使用代码创建结果区")
-    }
-
-    override func layout() {
-        super.layout()
-        let width = scroll.contentSize.width
-        // 布局中重算只更新高度，不回调外层：避免在布局过程里改窗口尺寸造成重入。
-        if width > 0, width != layoutWidth { updateTextHeight(width: width, notify: false) }
-    }
-
-    func setSource(_ source: String) {
-        sourceLabel.stringValue = source
-        textView.setAccessibilityLabel(source)
-        let offline = source.hasPrefix("词典")
-        badge.stringValue = offline ? "离线" : source.hasPrefix("机器") ? "机翻" : source.contains("Qwen") ? "AI" : "译文"
-        badge.textColor = offline ? AppColors.success : AppColors.accent
-        copyButton.setAccessibilityLabel(source + "复制")
-    }
-
-    func setResult(_ text: String) {
-        textView.string = text
-        textView.needsDisplay = true
-        copyButton.isEnabled = !text.isEmpty
-        copyButton.title = "复制"
-        setError(nil)
-        scroll.contentView.scroll(to: .zero)
-        scroll.reflectScrolledClipView(scroll.contentView)
-    }
-
-    func setError(_ error: String?) {
-        errorLabel.stringValue = error ?? ""
-        errorLabel.isHidden = error == nil
-        updateTextHeight(width: layoutWidth > 0 ? layoutWidth : scroll.contentSize.width, notify: true)
-    }
-
-    func clear() {
-        textView.string = ""
-        textView.needsDisplay = true
-        copyButton.isEnabled = false
-        copyButton.title = "复制"
-        setError(nil)
-    }
-
-    @objc private func copyResult(_ sender: Any?) {
-        guard !textView.string.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(textView.string, forType: .string) {
-            copyButton.title = "已复制"
-        } else {
-            setError("无法写入剪贴板，请选中译文手动复制。")
+        switch recovery {
+        case .machineOnly:
+            translateMachineOnly(nil)
+        case .openServices:
+            saveEditorSelection()
+            onServiceSettings?()
+        case .openPermission(let kind):
+            onOpenPermission?(kind)
+        case nil:
+            break
         }
     }
 
-    private func updateTextHeight(width: CGFloat, notify: Bool) {
-        let width = width > 0 ? width : 388
-        layoutWidth = width
-        errorLabel.preferredMaxLayoutWidth = width
-        guard let container = textView.textContainer, let manager = textView.layoutManager else { return }
-        container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
-        manager.ensureLayout(for: container)
-        textHeight.constant = max(24, ceil(manager.usedRect(for: container).height) + 2 * textView.textContainerInset.height)
-        let errorHeight = errorLabel.isHidden ? 0 : ceil(errorLabel.fittingSize.height) + document.spacing
-        scrollHeight.constant = min(textHeight.constant + errorHeight, Self.maxTextHeight)
-        if notify { onContentHeightChange?() }
+    private func cancelPendingWork() {
+        captureTask?.cancel()
+        captureTask = nil
+        captureStatus = ""
+        instantLookupTask?.cancel()
+        instantLookupTask = nil
+        requestTask?.cancel()
+        requestTask = nil
+        activeService = nil
+        activeRequestID = nil
     }
-}
 
-@MainActor
-private func configureTextView(_ textView: NSTextView, editable: Bool) {
-    textView.isEditable = editable
-    textView.isSelectable = true
-    textView.isRichText = false
-    textView.importsGraphics = false
-    textView.allowsUndo = editable
-    textView.drawsBackground = false
-    textView.font = .systemFont(ofSize: 14)
-    textView.textColor = AppColors.text
-    textView.insertionPointColor = AppColors.accent
-    textView.selectedTextAttributes = [.backgroundColor: AppColors.accent, .foregroundColor: AppColors.onAccent]
-    textView.textContainerInset = NSSize(width: 0, height: 4)
-    textView.isHorizontallyResizable = false
-    textView.textContainer?.widthTracksTextView = true
-    textView.textContainer?.lineFragmentPadding = 0
-    textView.isAutomaticQuoteSubstitutionEnabled = false
-    textView.isAutomaticDashSubstitutionEnabled = false
-    textView.isAutomaticTextReplacementEnabled = false
-    textView.isAutomaticSpellingCorrectionEnabled = false
-    let paragraph = NSMutableParagraphStyle()
-    paragraph.lineSpacing = 4
-    textView.defaultParagraphStyle = paragraph
-}
+    // MARK: - 界面刷新与高度计算
 
-@MainActor
-private func scrollView(document: NSView) -> NSScrollView {
-    let scroll = NSScrollView()
-    scroll.borderType = .noBorder
-    scroll.drawsBackground = false
-    scroll.hasVerticalScroller = true
-    scroll.hasHorizontalScroller = false
-    scroll.autohidesScrollers = true
-    scroll.documentView = document
-    return scroll
-}
+    private func refreshUI() {
+        let isRecognizing = !captureStatus.isEmpty
+        if isRecognizing {
+            if !sourceTextView.string.isEmpty { sourceTextView.string = "" }
+            sourceTextView.placeholder = "正在识别截图文字…"
+            primaryPane.textView.placeholder = ""
+        } else {
+            sourceTextView.placeholder = "输入原文"
+            primaryPane.textView.placeholder = "↩ 翻译"
+            if sourceTextView.string != session.source {
+                sourceTextView.string = session.source
+            }
+        }
 
-@MainActor
-private func label(_ text: String, size: CGFloat, color: NSColor) -> NSTextField {
-    let label = NSTextField(labelWithString: text)
-    label.font = .systemFont(ofSize: size)
-    label.textColor = color
-    return label
-}
+        let hasText = !isRecognizing && !session.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        dirPill.title = session.target == .english ? "中 → 英" : "英 → 中"
+        dirPill.locked = session.locked
+        dirPill.isEnabled = hasText
+        dirPill.invalidateIntrinsicContentSize()
+        dirPill.needsDisplay = true
 
-@MainActor
-private func row(_ views: [NSView]) -> NSStackView {
-    let stack = NSStackView(views: views)
-    stack.orientation = .horizontal
-    stack.alignment = .centerY
-    stack.spacing = 8
-    return stack
-}
+        mergeButton.isHidden = isRecognizing || !session.source.contains("\n")
+        clearButton.isHidden = isRecognizing || session.source.isEmpty
+        let pending = !isRecognizing && awaitingConfirmation
+        primaryButton.isEnabled = hasText && !pending
+        qwenButton.isEnabled = hasText && !pending
+        histPrevButton.isEnabled = !isRecognizing && history.canGoBack
+        histNextButton.isEnabled = !isRecognizing && history.canGoForward
 
-@MainActor
-private func append(_ view: NSView, to stack: NSStackView) {
-    view.translatesAutoresizingMaskIntoConstraints = false
-    stack.addArrangedSubview(view)
-    view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-}
+        // 动态状态：空闲完全留白
+        let primaryIsStale = !isRecognizing && session.primary != nil && session.primary?.version != session.version
+        if activeService != nil || isRecognizing {
+            statusLabel.stringValue = isRecognizing ? captureStatus : (activeService == .qwen ? "AI 翻译中…" : "翻译中…")
+            statusLabel.toolTip = nil
+            statusLabel.textColor = AppColors.secondaryText
+            statusActionButton.title = "取消"
+            statusActionButton.setAccessibilityIdentifier("cancelTranslation")
+            statusActionButton.isHidden = false
+        } else if pending && captureTask == nil && recovery == nil {
+            statusLabel.stringValue = statusMessage.isEmpty ? "首次使用" : statusMessage
+            statusLabel.textColor = AppColors.secondaryText
+            statusLabel.toolTip = nil
+            statusActionButton.title = "继续翻译"
+            statusActionButton.setAccessibilityIdentifier("confirmExternal")
+            statusActionButton.isHidden = !hasText
+        } else if !statusMessage.isEmpty {
+            statusLabel.stringValue = statusMessage
+            statusLabel.textColor = recovery == nil ? AppColors.error : AppColors.warning
+            switch recovery {
+            case .machineOnly:
+                statusActionButton.title = "继续机翻"
+                statusActionButton.setAccessibilityIdentifier("machineOnly")
+                statusActionButton.isHidden = false
+            case .openServices:
+                statusActionButton.title = "去配置"
+                statusActionButton.setAccessibilityIdentifier("openServicesRecovery")
+                statusActionButton.isHidden = false
+            case .openPermission:
+                statusActionButton.title = "去开启"
+                statusActionButton.setAccessibilityIdentifier("openPermissionsRecovery")
+                statusActionButton.isHidden = false
+            case nil:
+                statusActionButton.isHidden = true
+            }
+            statusLabel.toolTip = detailedError.isEmpty ? statusMessage : detailedError
+        } else if primaryIsStale {
+            statusLabel.stringValue = "按 ↩ 更新"
+            statusLabel.textColor = AppColors.secondaryText
+            statusLabel.toolTip = nil
+            statusActionButton.isHidden = true
+        } else {
+            statusLabel.stringValue = ""
+            statusLabel.toolTip = nil
+            statusActionButton.isHidden = true
+        }
 
-@MainActor
-private func separator() -> NSBox {
-    let line = NSBox()
-    line.boxType = .separator
-    line.heightAnchor.constraint(equalToConstant: 1).isActive = true
-    return line
+        let detail = isRecognizing ? "" : (pending ? "划词和截图识别在本机完成，必要时将文字发送给阿里云机翻，不上传图片。确认后，后续划词和截图将自动翻译。" : detailedError)
+        if errorText.string != detail {
+            errorText.string = detail
+            errorText.textColor = pending ? AppColors.secondaryText : AppColors.error
+            errorText.scroll(.zero)
+        }
+        errorBannerWrap.isHidden = detail.isEmpty
+
+        // 两栏独立归属；截图识别期间隐藏旧结果避免误导，取消或失败后自动恢复原草稿。
+        if isRecognizing {
+            primaryPane.display(nil, current: false)
+            qwenPane.display(nil, current: false)
+            qwenPane.isHidden = true
+            qwenSeparator.isHidden = true
+        } else {
+            let primaryCurrent = session.primary?.version == session.version
+            let aiCurrent = session.ai?.version == session.version
+            primaryPane.display(session.primary, current: primaryCurrent)
+            let aiVisible = session.ai != nil || activeService == .qwen
+            qwenPane.display(session.ai, current: aiCurrent)
+            qwenPane.isHidden = !aiVisible
+            qwenSeparator.isHidden = !aiVisible
+        }
+
+        updateLayoutHeights()
+    }
+
+    private func updateLayoutHeights() {
+        let measuredInput = sourceTextView.measure(width: 388)
+        let resultMinimum: CGFloat = qwenPane.isHidden ? 64 : 129
+        var errorHeight: CGFloat = 0
+        if !errorBannerWrap.isHidden {
+            let fullHeight = errorText.measure(width: 388)
+            let available = maxPanelHeight - 165 - 47 - resultMinimum - 16
+            let viewport = min(fullHeight, 54, max(20, available))
+            errorText.setFrameSize(NSSize(width: 388, height: fullHeight))
+            errorScrollHeight.constant = viewport
+            errorHeight = viewport + 16
+        }
+        let maxInput = max(47, maxPanelHeight - 165 - errorHeight - resultMinimum)
+        let inputHeight = min(max(47, measuredInput), 124, maxInput)
+        sourceScrollHeight.constant = inputHeight
+        sourceTextView.setFrameSize(NSSize(width: 388, height: max(inputHeight, measuredInput)))
+
+        // 固定开销：顶栏 34 + 分割线 1 + 输入上下距 23 + 工具条 24 + 间距 8 + 分割线 1 + 动作条 42 + 分割线 1 + 分割线 1 + 底栏 30 = 165pt
+        let chromeHeight: CGFloat = 165 + inputHeight + errorHeight
+        let aiVisible = !qwenPane.isHidden
+        let availableResults = max(0, maxPanelHeight - chromeHeight)
+        let primaryDesired = (session.primary == nil || !captureStatus.isEmpty) ? 56 : max(64, primaryPane.desiredHeight)
+        let aiDesired = aiVisible ? max(64, qwenPane.desiredHeight) : 0
+        let allocated = FloatingPanelLayout.allocateResultHeights(
+            availableForResults: availableResults,
+            primaryDesired: primaryDesired,
+            aiDesired: aiDesired,
+            aiVisible: aiVisible
+        )
+        primaryHeightConstraint.constant = allocated.primary
+        qwenHeightConstraint.constant = allocated.ai
+        let total = chromeHeight + allocated.primary + (aiVisible ? allocated.ai + 1 : 0)
+        currentPreferredHeight = total
+        onPreferredHeightChange?(total)
+    }
+
+    private func horizontal(_ views: [NSView], spacing: CGFloat) -> NSStackView {
+        let stack = NSStackView(views: views)
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = spacing
+        return stack
+    }
+
+    private func paddedRow(_ views: [NSView], leading: CGFloat, trailing: CGFloat, spacing: CGFloat) -> NSStackView {
+        let stack = horizontal(views, spacing: spacing)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: leading, bottom: 0, right: trailing)
+        return stack
+    }
+
+    private func append(_ subview: NSView, to stack: NSStackView) {
+        subview.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(subview)
+        subview.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
 }

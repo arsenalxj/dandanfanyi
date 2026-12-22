@@ -11,8 +11,8 @@ final class CredentialsViewController: NSViewController {
     private let idField = NSSecureTextField()
     private let secretField = NSSecureTextField()
     private let qwenField = NSSecureTextField()
-    private let machine = ServiceCard()
-    private let ai = ServiceCard()
+    private let machine = ServiceSection()
+    private let ai = ServiceSection()
     private let loadMessage = NSTextField(wrappingLabelWithString: "正在读取钥匙串…")
     private let retryButton = NSButton(title: "重新读取", target: nil, action: nil)
     private var credentials = APICredentials()
@@ -33,11 +33,12 @@ final class CredentialsViewController: NSViewController {
     required init?(coder: NSCoder) { fatalError("仅支持代码初始化") }
 
     override func loadView() {
-        view = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 480))
+        view = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 360))
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
+        scroll.borderType = .noBorder
         scroll.setAccessibilityIdentifier("credentialServicesScroll")
         scroll.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scroll)
@@ -48,40 +49,48 @@ final class CredentialsViewController: NSViewController {
             scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
-        for (field, identifier) in [(idField, "alibabaAccessKeyID"), (secretField, "alibabaAccessKeySecret"), (qwenField, "qwenAPIKey")] {
-            field.font = .systemFont(ofSize: 13)
+        for (field, identifier, placeholder) in [
+            (idField, "alibabaAccessKeyID", "AccessKey ID"),
+            (secretField, "alibabaAccessKeySecret", "AccessKey Secret"),
+            (qwenField, "qwenAPIKey", "API Key（北京）")
+        ] {
+            field.font = .systemFont(ofSize: 12)
             field.textColor = AppColors.text
-            field.backgroundColor = AppColors.surface
-            field.placeholderAttributedString = NSAttributedString(string: "输入新凭据，已保存内容不会显示", attributes: [.foregroundColor: AppColors.secondaryText])
+            field.backgroundColor = AppColors.background
+            field.placeholderAttributedString = NSAttributedString(
+                string: placeholder,
+                attributes: [.foregroundColor: AppColors.secondaryText]
+            )
+            field.setAccessibilityLabel(placeholder)
             field.setAccessibilityIdentifier(identifier)
-            field.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
+            field.heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
         }
-        let machineCard = makeCard(machine, service: .machine, title: "机器翻译",
-                                   provider: "阿里云 · TranslateGeneral",
-                                   fields: [fieldGroup("AccessKey ID", field: idField),
-                                            fieldGroup("AccessKey Secret", field: secretField)])
-        let aiCard = makeCard(ai, service: .ai, title: "AI 翻译",
-                              provider: "阿里云百炼 · Qwen-MT-Flash",
-                              fields: [fieldGroup("API Key（北京地域）", field: qwenField)])
+
+        let machineSection = makeSection(machine, service: .machine, title: "阿里云机翻", fields: [idField, secretField])
+        let aiSection = makeSection(ai, service: .ai, title: "Qwen-MT-Flash", fields: [qwenField])
+
         loadMessage.font = .systemFont(ofSize: 11)
         if loading { loadMessage.textColor = AppColors.secondaryText }
         loadMessage.setAccessibilityIdentifier("credentialLoadStatus")
-        GlassStyle.button(retryButton)
+
+        Style.button(retryButton)
         retryButton.target = self
         retryButton.action = #selector(retryLoad)
         retryButton.setAccessibilityIdentifier("retryLoadCredentials")
-        let note = NSTextField(wrappingLabelWithString:
-            "凭据仅保存在本机钥匙串。两项服务独立配置；AI 仅在点击时调用，不会自动调用。")
+
+        let note = NSTextField(wrappingLabelWithString: "仅存本机钥匙串，AI 需手动触发")
         note.font = .systemFont(ofSize: 11)
         note.textColor = AppColors.secondaryText
-        let stack = NSStackView(views: [loadMessage, retryButton, machineCard, aiCard, note])
+
+        let stack = NSStackView(views: [loadMessage, retryButton, machineSection, Style.separator(), aiSection, note])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 14
+        stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
-        for child in [loadMessage, machineCard, aiCard, note] {
+        for child in stack.arrangedSubviews where child !== retryButton {
             child.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
+
         let document = CredentialDocumentView()
         document.translatesAutoresizingMaskIntoConstraints = false
         document.addSubview(stack)
@@ -96,72 +105,69 @@ final class CredentialsViewController: NSViewController {
         refreshState()
     }
 
-    private func makeCard(_ card: ServiceCard, service: Service, title: String,
-                          provider: String, fields: [NSStackView]) -> NSView {
+    private func makeSection(_ section: ServiceSection, service: Service, title: String, fields: [NSSecureTextField]) -> NSView {
         let prefix = service == .machine ? "machine" : "ai"
         let heading = NSTextField(labelWithString: title)
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
+        heading.font = .systemFont(ofSize: 12, weight: .semibold)
         heading.textColor = AppColors.text
-        let supplier = NSTextField(labelWithString: provider)
-        supplier.font = .systemFont(ofSize: 11)
-        supplier.textColor = AppColors.secondaryText
-        card.status.font = .systemFont(ofSize: 11)
-        card.status.setAccessibilityIdentifier("\(prefix)CredentialStatus")
-        card.message.font = .systemFont(ofSize: 11)
-        card.message.setAccessibilityIdentifier("\(prefix)CredentialMessage")
+
+        section.status.font = .systemFont(ofSize: 11)
+        section.status.setAccessibilityIdentifier("\(prefix)CredentialStatus")
+        section.message.font = .systemFont(ofSize: 11)
+        section.message.setAccessibilityIdentifier("\(prefix)CredentialMessage")
+
         for (button, action, identifier) in [
-            (card.save, #selector(save(_:)), "\(prefix)SaveCredentials"),
-            (card.remove, #selector(requestRemoval(_:)), "\(prefix)RemoveCredentials"),
-            (card.confirm, #selector(confirmRemoval(_:)), "\(prefix)ConfirmRemoval"),
-            (card.cancel, #selector(cancelRemoval(_:)), "\(prefix)CancelRemoval")
+            (section.save, #selector(save(_:)), "\(prefix)SaveCredentials"),
+            (section.remove, #selector(requestRemoval(_:)), "\(prefix)RemoveCredentials"),
+            (section.confirm, #selector(confirmRemoval(_:)), "\(prefix)ConfirmRemoval"),
+            (section.cancel, #selector(cancelRemoval(_:)), "\(prefix)CancelRemoval")
         ] {
-            GlassStyle.button(button, primary: button === card.save)
+            if button === section.save || button === section.confirm || button === section.cancel {
+                Style.button(button, primary: button === section.save)
+            } else {
+                button.isBordered = false
+                button.font = .systemFont(ofSize: 11.5)
+                button.contentTintColor = AppColors.error
+            }
             button.tag = service.rawValue
             button.target = self
             button.action = action
             button.setAccessibilityIdentifier(identifier)
         }
-        let buttons = NSStackView(views: [card.save, NSView(), card.remove])
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
-        let warning = NSTextField(wrappingLabelWithString: "确定移除此服务的本机凭据？另一项服务不受影响。")
-        warning.font = .systemFont(ofSize: 11)
-        warning.textColor = AppColors.warning
-        let confirmButtons = NSStackView(views: [card.confirm, card.cancel, NSView()])
-        confirmButtons.orientation = .horizontal
-        confirmButtons.spacing = 8
-        card.confirmation.orientation = .vertical
-        card.confirmation.alignment = .leading
-        card.confirmation.spacing = 8
-        card.confirmation.addArrangedSubview(warning)
-        card.confirmation.addArrangedSubview(confirmButtons)
-        warning.widthAnchor.constraint(equalTo: card.confirmation.widthAnchor).isActive = true
-        let headingRow = NSStackView(views: [heading, NSView(), card.status])
+
+        let headingRow = NSStackView(views: [heading, NSView(), section.status])
         headingRow.orientation = .horizontal
         headingRow.alignment = .centerY
-        let form = NSStackView(views: [headingRow, supplier] + fields + [buttons, card.confirmation, card.message])
+
+        let buttons = NSStackView(views: [section.save, NSView(), section.remove])
+        buttons.orientation = .horizontal
+        buttons.alignment = .centerY
+        buttons.spacing = 8
+
+        let confirmButtons = NSStackView(views: [section.confirm, section.cancel, NSView()])
+        confirmButtons.orientation = .horizontal
+        confirmButtons.spacing = 8
+
+        let warning = NSTextField(wrappingLabelWithString: "确认移除该服务配置？")
+        warning.font = .systemFont(ofSize: 11)
+        warning.textColor = AppColors.warning
+
+        section.confirmation.orientation = .vertical
+        section.confirmation.alignment = .leading
+        section.confirmation.spacing = 6
+        section.confirmation.addArrangedSubview(warning)
+        section.confirmation.addArrangedSubview(confirmButtons)
+        warning.widthAnchor.constraint(equalTo: section.confirmation.widthAnchor).isActive = true
+
+        let form = NSStackView(views: [headingRow] + fields + [buttons, section.confirmation, section.message])
         form.orientation = .vertical
         form.alignment = .leading
-        form.spacing = 10
+        form.spacing = 8
         for child in form.arrangedSubviews {
             child.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
         }
-        let container = GlassStyle.card(containing: form, inset: 14)
-        container.setAccessibilityIdentifier("\(prefix)CredentialCard")
-        return container
-    }
-
-    private func fieldGroup(_ title: String, field: NSSecureTextField) -> NSStackView {
-        let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 12)
-        label.textColor = AppColors.text
-        field.setAccessibilityLabel(title)
-        let group = NSStackView(views: [label, field])
-        group.orientation = .vertical
-        group.alignment = .leading
-        group.spacing = 6
-        field.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
-        return group
+        form.setAccessibilityIdentifier("\(prefix)CredentialCard")
+        return form
     }
 
     func updateCredentials(_ value: APICredentials) {
@@ -194,11 +200,10 @@ final class CredentialsViewController: NSViewController {
     }
 
     func cancelSave() {
-        // 钥匙串写入不可撤回；任务仍需收尾同步结果，之后才允许下一次整份写入。
         saveTask?.cancel()
     }
 
-    private func card(for service: Service) -> ServiceCard { service == .machine ? machine : ai }
+    private func section(for service: Service) -> ServiceSection { service == .machine ? machine : ai }
 
     private func hasCredentials(for service: Service) -> Bool {
         service == .machine
@@ -212,18 +217,18 @@ final class CredentialsViewController: NSViewController {
         retryButton.isHidden = ready || loading
         retryButton.isEnabled = !saving && !loading
         for service in [Service.machine, .ai] {
-            let card = card(for: service)
+            let section = section(for: service)
             let complete = service == .machine
                 ? !credentials.alibabaAccessKeyID.isEmpty && !credentials.alibabaAccessKeySecret.isEmpty
                 : !credentials.qwenAPIKey.isEmpty
-            card.status.stringValue = !ready ? "配置未读取" : complete ? "已配置" : hasCredentials(for: service) ? "配置不完整" : "未配置"
-            card.status.textColor = complete && ready ? AppColors.success : AppColors.secondaryText
-            card.save.isEnabled = ready && !saving && !card.confirmingRemoval
-            card.remove.isEnabled = ready && !saving && hasCredentials(for: service) && !card.confirmingRemoval
-            card.confirmation.isHidden = !card.confirmingRemoval
-            card.confirm.isEnabled = ready && !saving
-            card.cancel.isEnabled = !saving
-            card.message.isHidden = card.message.stringValue.isEmpty
+            section.status.stringValue = !ready ? "未读取" : complete ? "已配置" : hasCredentials(for: service) ? "不完整" : "未配置"
+            section.status.textColor = complete && ready ? AppColors.success : AppColors.warning
+            section.save.isEnabled = ready && !saving && !section.confirmingRemoval
+            section.remove.isEnabled = ready && !saving && hasCredentials(for: service) && !section.confirmingRemoval
+            section.confirmation.isHidden = !section.confirmingRemoval
+            section.confirm.isEnabled = ready && !saving
+            section.cancel.isEnabled = !saving
+            section.message.isHidden = section.message.stringValue.isEmpty
         }
     }
 
@@ -235,14 +240,14 @@ final class CredentialsViewController: NSViewController {
 
     @objc private func save(_ sender: NSButton) {
         guard ready, !loading, !saving, let service = Service(rawValue: sender.tag) else { return }
-        let card = card(for: service)
-        guard !card.confirmingRemoval else { return }
+        let section = section(for: service)
+        guard !section.confirmingRemoval else { return }
         var value = credentials
         if service == .machine {
             let id = idField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let secret = secretField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty, !secret.isEmpty else {
-                card.setMessage("请完整填写 AccessKey ID 和 AccessKey Secret。", error: true)
+                section.setMessage("请填完整", error: true)
                 refreshState()
                 return
             }
@@ -251,7 +256,7 @@ final class CredentialsViewController: NSViewController {
         } else {
             let key = qwenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty else {
-                card.setMessage("请填写 API Key。", error: true)
+                section.setMessage("请填写 API Key", error: true)
                 refreshState()
                 return
             }
@@ -262,19 +267,19 @@ final class CredentialsViewController: NSViewController {
 
     @objc private func requestRemoval(_ sender: NSButton) {
         guard ready, !loading, !saving, let service = Service(rawValue: sender.tag), hasCredentials(for: service) else { return }
-        card(for: service).confirmingRemoval = true
+        section(for: service).confirmingRemoval = true
         refreshState()
     }
 
     @objc private func cancelRemoval(_ sender: NSButton) {
         guard !saving, let service = Service(rawValue: sender.tag) else { return }
-        card(for: service).confirmingRemoval = false
+        section(for: service).confirmingRemoval = false
         refreshState()
     }
 
     @objc private func confirmRemoval(_ sender: NSButton) {
         guard ready, !loading, !saving, let service = Service(rawValue: sender.tag),
-              card(for: service).confirmingRemoval, hasCredentials(for: service) else { return }
+              section(for: service).confirmingRemoval, hasCredentials(for: service) else { return }
         var value = credentials
         if service == .machine {
             value.alibabaAccessKeyID = ""
@@ -287,9 +292,9 @@ final class CredentialsViewController: NSViewController {
 
     private func persist(_ value: APICredentials, service: Service, removing: Bool) {
         saving = true
-        let card = card(for: service)
-        card.confirmingRemoval = false
-        card.setMessage(removing ? "正在移除…" : "正在保存…")
+        let section = section(for: service)
+        section.confirmingRemoval = false
+        section.setMessage(removing ? "正在移除…" : "正在保存…")
         refreshState()
         saveTask = Task { [weak self, saveCredentials] in
             do {
@@ -303,15 +308,15 @@ final class CredentialsViewController: NSViewController {
                 } else {
                     self.qwenField.stringValue = ""
                 }
-                card.setMessage(removing ? "已移除该服务的配置。" : "已保存该服务的配置。")
+                section.setMessage(removing ? "已移除" : "已保存")
                 self.saving = false
                 self.saveTask = nil
                 self.refreshState()
                 self.onSaved?(value)
             } catch {
                 guard let self else { return }
-                card.setMessage(error is CancellationError ? "已取消操作，输入已保留。" : error.localizedDescription,
-                                error: !(error is CancellationError))
+                section.setMessage(error is CancellationError ? "已取消" : error.localizedDescription,
+                                   error: !(error is CancellationError))
                 self.saving = false
                 self.saveTask = nil
                 self.refreshState()
@@ -321,11 +326,11 @@ final class CredentialsViewController: NSViewController {
 }
 
 @MainActor
-private final class ServiceCard {
+private final class ServiceSection {
     let status = NSTextField(labelWithString: "")
     let message = NSTextField(wrappingLabelWithString: "")
     let save = NSButton(title: "保存", target: nil, action: nil)
-    let remove = NSButton(title: "移除配置", target: nil, action: nil)
+    let remove = NSButton(title: "移除", target: nil, action: nil)
     let confirm = NSButton(title: "确认移除", target: nil, action: nil)
     let cancel = NSButton(title: "取消", target: nil, action: nil)
     let confirmation = NSStackView()
