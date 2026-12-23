@@ -104,12 +104,14 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
     private let dirPill = PillButton(title: "英 → 中")
     private let mergeButton = MicroPillButton(title: "合行")
     private var clearButton: IconButton!
-    private let primaryButton = NSButton(title: "翻译  ↩", target: nil, action: nil)
-    private let qwenButton = NSButton(title: "AI  ⌘⇧↩", target: nil, action: nil)
+    private let primaryButton = ActionButton(title: "翻译  ↩")
+    private let qwenButton = ActionButton(title: "AI  ⌘⇧↩")
+    private let statusPulse = PulseDotView(diameter: 6)
     private let statusLabel = NSTextField(labelWithString: "")
     private let statusActionButton = MicroPillButton(title: "")
     private let shortcutButton = NSButton(title: "⌥⇧T", target: nil, action: nil)
     private let quitButton = NSButton(title: "退出", target: nil, action: nil)
+    private var pendingHistorySlideDX: CGFloat = 0
 
     init(
         client: TranslationClient = TranslationClient(),
@@ -224,6 +226,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         qwenButton.setAccessibilityIdentifier("qwenTranslate")
         Style.button(qwenButton, primary: false)
 
+        statusLabel.wantsLayer = true
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = AppColors.secondaryText
         statusLabel.lineBreakMode = .byTruncatingTail
@@ -235,7 +238,8 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         statusActionButton.setAccessibilityIdentifier("statusAction")
         statusActionButton.isHidden = true
 
-        let actionBar = paddedRow([primaryButton, qwenButton, NSView(), statusLabel, statusActionButton],
+        let statusGroup = horizontal([statusPulse, statusLabel], spacing: 5)
+        let actionBar = paddedRow([primaryButton, qwenButton, NSView(), statusGroup, statusActionButton],
                                   leading: 16, trailing: 16, spacing: 7)
         actionBar.heightAnchor.constraint(equalToConstant: 42).isActive = true
         append(actionBar, to: root)
@@ -248,6 +252,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         errorScrollHeight = errorScroll.heightAnchor.constraint(equalToConstant: 0)
         errorScrollHeight.isActive = true
         let banner = NSStackView(views: [errorScroll])
+        banner.wantsLayer = true
         banner.orientation = .vertical
         banner.alignment = .leading
         banner.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
@@ -353,11 +358,17 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         if isViewLoaded { refreshUI() }
     }
 
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        statusPulse.resumeAnimationIfActive()
+    }
+
     func pauseTimersOnHide() {
         instantLookupTask?.cancel()
         instantLookupTask = nil
-        primaryPane.resetFeedback()
-        qwenPane.resetFeedback()
+        statusPulse.suspendAnimation()
+        primaryPane.resetFeedback(animated: false)
+        qwenPane.resetFeedback(animated: false)
         if captureTask != nil { cancelTranslation() }
     }
 
@@ -695,6 +706,7 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         session.selection = sourceTextView.selectedRange()
         statusMessage = ""
         recovery = nil
+        dirPill.pulseFlip()
         if awaitingConfirmation { refreshUI() } else { translatePrimary(nil) }
     }
 
@@ -741,7 +753,9 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         recovery = nil
         sourceTextView.string = target.source
         restoreFocus()
+        pendingHistorySlideDX = forward ? 8 : -8
         refreshUI()
+        pendingHistorySlideDX = 0
     }
 
     @objc private func togglePin(_ sender: Any?) { onTogglePin?() }
@@ -820,8 +834,14 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
         histNextButton.isEnabled = !isRecognizing && history.canGoForward
 
         // 动态状态：空闲完全留白
+        let previousStatus = statusLabel.stringValue
+        let wasActionHidden = statusActionButton.isHidden
         let primaryIsStale = !isRecognizing && session.primary != nil && session.primary?.version != session.version
-        if activeService != nil || isRecognizing {
+        let isWorking = activeService != nil || isRecognizing
+        statusPulse.dotColor = AppColors.secondaryText
+        statusPulse.setActive(isWorking)
+        if isWorking {
+            statusPulse.resumeAnimationIfActive()
             statusLabel.stringValue = isRecognizing ? captureStatus : (activeService == .qwen ? "AI 翻译中…" : "翻译中…")
             statusLabel.toolTip = nil
             statusLabel.textColor = AppColors.secondaryText
@@ -866,28 +886,46 @@ final class TranslationViewController: NSViewController, NSTextViewDelegate {
             statusActionButton.isHidden = true
         }
 
+        if view.window?.isVisible == true {
+            if previousStatus != statusLabel.stringValue {
+                Motion.crossfade(layer: statusLabel.layer, duration: 0.12)
+            }
+            if wasActionHidden && !statusActionButton.isHidden {
+                Motion.animateReveal(layer: statusActionButton.layer, dx: 0, dy: 0, duration: 0.14)
+            }
+        }
+
         let detail = isRecognizing ? "" : (pending ? "划词和截图识别在本机完成，必要时将文字发送给阿里云机翻，不上传图片。确认后，后续划词和截图将自动翻译。" : detailedError)
+        let wasErrorHidden = errorBannerWrap.isHidden
         if errorText.string != detail {
             errorText.string = detail
             errorText.textColor = pending ? AppColors.secondaryText : AppColors.error
             errorText.scroll(.zero)
         }
         errorBannerWrap.isHidden = detail.isEmpty
+        if wasErrorHidden && !errorBannerWrap.isHidden && view.window?.isVisible == true {
+            Motion.animateReveal(layer: errorBannerWrap.layer, dx: 0, dy: -3, duration: 0.14)
+        }
 
         // 两栏独立归属；截图识别期间隐藏旧结果避免误导，取消或失败后自动恢复原草稿。
+        let slideDX = pendingHistorySlideDX
         if isRecognizing {
             primaryPane.display(nil, current: false)
             qwenPane.display(nil, current: false)
             qwenPane.isHidden = true
             qwenSeparator.isHidden = true
         } else {
+            let wasQwenHidden = qwenPane.isHidden
             let primaryCurrent = session.primary?.version == session.version
             let aiCurrent = session.ai?.version == session.version
-            primaryPane.display(session.primary, current: primaryCurrent)
+            primaryPane.display(session.primary, current: primaryCurrent, slideDX: slideDX)
             let aiVisible = session.ai != nil || activeService == .qwen
-            qwenPane.display(session.ai, current: aiCurrent)
+            qwenPane.display(session.ai, current: aiCurrent, slideDX: slideDX)
             qwenPane.isHidden = !aiVisible
             qwenSeparator.isHidden = !aiVisible
+            if wasQwenHidden && aiVisible && view.window?.isVisible == true {
+                Motion.animateReveal(layer: qwenPane.layer, dx: slideDX, dy: slideDX == 0 ? 5 : 0)
+            }
         }
 
         updateLayoutHeights()

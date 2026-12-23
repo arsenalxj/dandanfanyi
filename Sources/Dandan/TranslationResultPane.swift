@@ -136,29 +136,38 @@ final class TranslationResultPane: NSView {
         textView = TranslationTextView(placeholder: ai ? "" : "↩ 翻译", editable: false)
         scroll = textView.makeScroll()
         super.init(frame: .zero)
+        wantsLayer = true
         let identifier = ai ? "qwenResult" : "primaryResult"
         setAccessibilityIdentifier(identifier + "Pane")
         textView.setAccessibilityIdentifier(identifier)
+        source.wantsLayer = true
         source.font = .systemFont(ofSize: 11)
+        stale.wantsLayer = true
         stale.font = .systemFont(ofSize: 11)
         stale.textColor = AppColors.warning
+        copyButton.wantsLayer = true
         copyButton.isBordered = false
         copyButton.font = .systemFont(ofSize: 11)
         copyButton.target = self
         copyButton.action = #selector(copyResult)
         copyButton.toolTip = ai ? "复制 AI 译文 ⌘⌥C" : "复制主译文 ⌘⇧C"
         copyButton.setAccessibilityIdentifier(ai ? "copyQwenResult" : "copyPrimaryResult")
+        scroll.wantsLayer = true
         for child in [source, stale, copyButton, scroll] { addSubview(child) }
         display(nil, current: false)
     }
 
     required init?(coder: NSCoder) { fatalError("仅支持代码初始化") }
 
-    func display(_ result: TranslationSession.Output?, current: Bool) {
+    func display(_ result: TranslationSession.Output?, current: Bool, slideDX: CGFloat = 0) {
         let changed = result?.publication != output?.publication
         let isStale = result != nil && !current
-        if changed || stale.isHidden == isStale {
-            resetFeedback()
+        let staleChanged = stale.isHidden == isStale
+        if changed || staleChanged {
+            resetFeedback(animated: false)
+            if staleChanged, window != nil {
+                Motion.crossfade(layer: stale.layer, duration: 0.12)
+            }
             stale.isHidden = !isStale
             textView.textColor = isStale ? AppColors.secondaryText : AppColors.text
         }
@@ -209,6 +218,11 @@ final class TranslationResultPane: NSView {
         scroll.reflectScrolledClipView(scroll.contentView)
         needsLayout = true
         needsDisplay = true
+        if result != nil, window?.isVisible == true {
+            let dy: CGFloat = slideDX == 0 ? 4 : 0
+            Motion.animateReveal(layer: source.layer, dx: slideDX, dy: dy)
+            Motion.animateReveal(layer: scroll.layer, dx: slideDX, dy: dy)
+        }
     }
 
     override func layout() {
@@ -239,23 +253,32 @@ final class TranslationResultPane: NSView {
         needsDisplay = true
     }
 
-    func resetFeedback() {
+    func resetFeedback(animated: Bool = false) {
         feedback?.cancel()
         feedback = nil
+        if animated, copyButton.title != "复制", window?.isVisible == true {
+            Motion.crossfade(layer: copyButton.layer, duration: 0.14)
+        }
         copyButton.title = "复制"
         copyButton.contentTintColor = AppColors.secondaryText
     }
 
     @objc func copyResult() {
         guard canCopy, let output else { return }
-        resetFeedback()
+        resetFeedback(animated: false)
         let count = pasteboard.clearContents()
         let copied = pasteboard.setString(output.text, forType: .string) && pasteboard.changeCount == count
+        if window?.isVisible == true {
+            Motion.crossfade(layer: copyButton.layer, duration: 0.12)
+        }
         copyButton.title = copied ? "已复制" : "请手动复制"
         copyButton.contentTintColor = copied ? AppColors.success : AppColors.error
+        if copied, window?.isVisible == true {
+            Motion.animatePop(layer: copyButton.layer, bounds: copyButton.bounds, fromScale: 0.90)
+        }
         feedback = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1500))
-            if !Task.isCancelled { self?.resetFeedback() }
+            if !Task.isCancelled { self?.resetFeedback(animated: true) }
         }
     }
 }

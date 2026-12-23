@@ -99,6 +99,9 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
     private var lastAutoCloseTime: TimeInterval = 0
+    private var lastPlacement: PanelPlacement = .centerTop
+    private var isClosing = false
+    private var closeGeneration: UInt64 = 0
 
     var isPinned = false {
         didSet {
@@ -117,7 +120,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     var onKeyEquivalent: ((NSEvent) -> Bool)?
     var onEscape: (() -> Void)?
 
-    var isVisible: Bool { panel.isVisible }
+    var isVisible: Bool { panel.isVisible && !isClosing }
 
     /// 防止点击菜单栏图标时：mouseDown 先触发外部关闭、mouseUp 又立刻重开。
     var recentlyAutoClosed: Bool {
@@ -166,21 +169,20 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         guard isVisible, !isPinned else { return }
         suspendedForScreenshot = true
         stopOutsideClickMonitor()
-        panel.orderOut(nil)
+        finishImmediateOrderOut()
     }
 
     func resumeAfterCancellation() {
         guard suspendedForScreenshot else { return }
         suspendedForScreenshot = false
-        panel.orderFrontRegardless()
-        panel.makeKey()
-        refreshOutsideClickMonitor()
+        presentPanel(placement: lastPlacement, wasHidden: true, wasClosing: false)
     }
 
     func show(placement: PanelPlacement, height: CGFloat, keepPositionIfPinned: Bool) {
         suspendedForScreenshot = false
         targetHeight = height
-        let keepCurrent = keepPositionIfPinned && isPinned && panel.isVisible && anchor != nil
+        lastPlacement = placement
+        let keepCurrent = keepPositionIfPinned && isPinned && isVisible && anchor != nil
         if !keepCurrent {
             let screen = screen(for: placement)
             currentScreen = screen
@@ -191,12 +193,21 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             )
             anchor = FloatingPanelLayout.preferredAnchor(for: placement, size: clampedSize, visibleFrame: visible)
         }
+        let wasHidden = !panel.isVisible
+        let wasClosing = isClosing
         applyFrame(animated: false)
         updateBorderColor()
+        presentPanel(placement: placement, wasHidden: wasHidden, wasClosing: wasClosing)
+    }
 
-        let wasHidden = !panel.isVisible
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if wasHidden && !reduceMotion {
+    private func presentPanel(placement: PanelPlacement, wasHidden: Bool, wasClosing: Bool) {
+        let currentTransform = panel.contentView?.layer?.presentation()?.transform
+        closeGeneration &+= 1
+        isClosing = false
+        panel.ignoresMouseEvents = false
+
+        let reduceMotion = Motion.reduceMotion
+        if wasHidden {
             panel.alphaValue = 0
         }
         // 非激活面板直接前置并成为 key window：全屏应用上方浮出不切桌面，也不抢走原应用菜单栏。
@@ -204,37 +215,139 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         panel.makeKey()
         refreshOutsideClickMonitor()
 
-        if wasHidden && !reduceMotion {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1
-            }
-        } else {
+        guard wasHidden || wasClosing else {
             panel.alphaValue = 1
+            if let layer = panel.contentView?.layer {
+                layer.removeAnimation(forKey: "motion.panel.transform")
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.transform = CATransform3DIdentity
+                CATransaction.commit()
+            }
+            return
+        }
+
+        if let contentView = panel.contentView, let layer = contentView.layer {
+            if reduceMotion {
+                layer.removeAnimation(forKey: "motion.panel.transform")
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.transform = CATransform3DIdentity
+                CATransaction.commit()
+            } else {
+                let startTransform = wasClosing
+                    ? (currentTransform ?? CATransform3DIdentity)
+                    : entranceTransform(for: placement, in: contentView.bounds)
+                Motion.animateSpringTransform(
+                    on: layer,
+                    from: startTransform,
+                    to: CATransform3DIdentity,
+                    spring: .snappy,
+                    key: "motion.panel.transform"
+                )
+            }
+        }
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = reduceMotion ? Motion.Duration.reducedFade : 0.15
+            ctx.timingFunction = Motion.Curve.easeOut
+            panel.animator().alphaValue = 1
         }
     }
 
     func updateHeight(_ height: CGFloat, animated: Bool = true) {
         targetHeight = height
-        guard panel.isVisible, !panel.didDragMove else { return }
+        guard isVisible, !panel.didDragMove else { return }
         applyFrame(animated: animated)
     }
 
-    func close(autoDismissed: Bool = false) {
+    func close(animated: Bool = true, autoDismissed: Bool = false) {
         suspendedForScreenshot = false
         stopOutsideClickMonitor()
-        guard panel.isVisible else { return }
+        guard isVisible else {
+            if !animated && panel.isVisible { finishImmediateOrderOut() }
+            return
+        }
         if autoDismissed {
             lastAutoCloseTime = ProcessInfo.processInfo.systemUptime
         }
-        panel.orderOut(nil)
+        isClosing = true
+        panel.ignoresMouseEvents = true
         onDidClose?()
+
+        guard animated else {
+            finishImmediateOrderOut()
+            return
+        }
+
+        let gen = closeGeneration &+ 1
+        closeGeneration = gen
+        let reduceMotion = Motion.reduceMotion
+        let duration = reduceMotion ? Motion.Duration.reducedFade : Motion.Duration.panelOut
+
+        if !reduceMotion, let contentView = panel.contentView, let layer = contentView.layer {
+            let exit = exitTransform(for: lastPlacement, in: contentView.bounds)
+            Motion.animateTransform(
+                on: layer,
+                to: exit,
+                duration: duration,
+                timing: Motion.Curve.easeIn,
+                key: "motion.panel.transform"
+            )
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = Motion.Curve.easeIn
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.closeGeneration == gen, self.isClosing else { return }
+                self.finishImmediateOrderOut()
+            }
+        })
+    }
+
+    private func finishImmediateOrderOut() {
+        closeGeneration &+= 1
+        isClosing = false
+        panel.ignoresMouseEvents = false
+        if let layer = panel.contentView?.layer {
+            layer.removeAnimation(forKey: "motion.panel.transform")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
+        panel.alphaValue = 1
+        panel.orderOut(nil)
+    }
+
+    private func entranceTransform(for placement: PanelPlacement, in bounds: CGRect) -> CATransform3D {
+        switch placement {
+        case .belowStatusItem:
+            return Motion.transform(around: CGPoint(x: bounds.midX, y: bounds.height), scale: 0.97, dy: 6)
+        case .centerTop:
+            return Motion.transform(around: CGPoint(x: bounds.midX, y: bounds.height), scale: 0.975, dy: 7)
+        case .nearPoint:
+            return Motion.centeredTransform(bounds: bounds, scale: 0.955, dy: 4)
+        }
+    }
+
+    private func exitTransform(for placement: PanelPlacement, in bounds: CGRect) -> CATransform3D {
+        switch placement {
+        case .belowStatusItem:
+            return Motion.transform(around: CGPoint(x: bounds.midX, y: bounds.height), scale: 0.975, dy: 4)
+        case .centerTop:
+            return Motion.transform(around: CGPoint(x: bounds.midX, y: bounds.height), scale: 0.98, dy: 4)
+        case .nearPoint:
+            return Motion.centeredTransform(bounds: bounds, scale: 0.96, dy: 2)
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {
         onResignKey?()
-        if !suspendedForScreenshot, !isPinned, panel.isVisible {
+        if !suspendedForScreenshot, !isPinned, isVisible {
             close(autoDismissed: true)
         }
     }
@@ -246,18 +359,18 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func screenParametersDidChange() {
-        guard panel.isVisible, !panel.didDragMove else { return }
+        guard isVisible, !panel.didDragMove else { return }
         currentScreen = panel.screen ?? NSScreen.main
         onMaxHeightChange?(currentMaxHeight)
         applyFrame(animated: false)
     }
 
     private func refreshOutsideClickMonitor() {
-        if panel.isVisible && !isPinned {
+        if isVisible && !isPinned {
             guard outsideClickMonitor == nil else { return }
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.panel.isVisible, !self.isPinned else { return }
+                    guard let self, self.isVisible, !self.isPinned else { return }
                     let mouse = NSEvent.mouseLocation
                     if !self.panel.frame.contains(mouse) {
                         self.close(autoDismissed: true)
@@ -296,11 +409,12 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 || abs(panel.frame.height - target.height) > 0.5
                 || abs(panel.frame.origin.x - target.origin.x) > 0.5
                 || abs(panel.frame.origin.y - target.origin.y) > 0.5 else { return }
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let reduceMotion = Motion.reduceMotion
         if animated && !reduceMotion {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.duration = Motion.Duration.panelResize
+                ctx.timingFunction = Motion.Curve.easeOut
+                ctx.allowsImplicitAnimation = true
                 panel.animator().setFrame(target, display: true)
             }
         } else {

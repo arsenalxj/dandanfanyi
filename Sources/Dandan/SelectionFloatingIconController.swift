@@ -17,13 +17,15 @@ final class SelectionFloatingIconController {
     private var dragStart: NSPoint?
     private var anchorPoint: NSPoint?
     private var pendingContext: SelectionCaptureService.SourceContext?
+    private var isHiding = false
+    private var hideGeneration: UInt64 = 0
 
     init(preferences: AppPreferences) {
         self.preferences = preferences
     }
 
     var isMonitoring: Bool { mouseMonitor != nil || dismissalMonitor != nil }
-    var isVisible: Bool { panel?.isVisible == true }
+    var isVisible: Bool { panel?.isVisible == true && !isHiding }
 
     func refreshMonitoring() {
         guard preferences.floatingOrbEnabled else {
@@ -71,7 +73,7 @@ final class SelectionFloatingIconController {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.hide() }
+                Task { @MainActor [weak self] in self?.hide(animated: true) }
             }
         }
     }
@@ -83,7 +85,7 @@ final class SelectionFloatingIconController {
     }
 
     private func stopMouseMonitorOnly() {
-        hide()
+        hide(animated: false)
         dragStart = nil
         if let mouseMonitor {
             NSEvent.removeMonitor(mouseMonitor)
@@ -95,7 +97,7 @@ final class SelectionFloatingIconController {
         }
     }
 
-    func hide() {
+    func hide(animated: Bool = false) {
         if let dismissalMonitor {
             NSEvent.removeMonitor(dismissalMonitor)
             self.dismissalMonitor = nil
@@ -106,15 +108,58 @@ final class SelectionFloatingIconController {
         dismissTask = nil
         anchorPoint = nil
         pendingContext = nil
-        panel?.orderOut(nil)
+
+        guard let panel else { return }
+        guard animated, isVisible else {
+            finishImmediateHide()
+            return
+        }
+
+        isHiding = true
+        let gen = hideGeneration &+ 1
+        hideGeneration = gen
+        panel.ignoresMouseEvents = true
+
+        let reduceMotion = Motion.reduceMotion
+        let duration = reduceMotion ? Motion.Duration.reducedFade : 0.10
+        if !reduceMotion, let contentView = panel.contentView, let layer = contentView.layer {
+            let exit = Motion.centeredTransform(bounds: contentView.bounds, scale: 0.80, dy: -2)
+            Motion.animateTransform(on: layer, to: exit, duration: duration, timing: Motion.Curve.easeIn, key: "motion.orb.transform")
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = Motion.Curve.easeIn
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.hideGeneration == gen, self.isHiding else { return }
+                self.finishImmediateHide()
+            }
+        })
+    }
+
+    private func finishImmediateHide() {
+        hideGeneration &+= 1
+        isHiding = false
+        guard let panel else { return }
+        panel.ignoresMouseEvents = false
+        if let layer = panel.contentView?.layer {
+            layer.removeAnimation(forKey: "motion.orb.transform")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
+        panel.alphaValue = 1
+        panel.orderOut(nil)
     }
 
     func handleEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
             let mouse = NSEvent.mouseLocation
-            if let panel, panel.isVisible, panel.frame.contains(mouse) { return }
-            hide()
+            if let panel, isVisible, panel.frame.contains(mouse) { return }
+            hide(animated: true)
             let blockedMods = event.modifierFlags.intersection([.command, .control, .option])
             dragStart = blockedMods.isEmpty ? mouse : nil
 
@@ -122,7 +167,7 @@ final class SelectionFloatingIconController {
             let mouse = NSEvent.mouseLocation
             let start = dragStart
             dragStart = nil
-            if let panel, panel.isVisible, panel.frame.contains(mouse) { return }
+            if let panel, isVisible, panel.frame.contains(mouse) { return }
             guard preferences.floatingOrbEnabled, PermissionManager.accessibility else { return }
             guard shouldSuppress?() != true else { return }
             guard let frontmost = NSWorkspace.shared.frontmostApplication,
@@ -142,10 +187,10 @@ final class SelectionFloatingIconController {
         case .mouseMoved:
             guard let anchorPoint else { return }
             let mouse = NSEvent.mouseLocation
-            if hypot(mouse.x - anchorPoint.x, mouse.y - anchorPoint.y) > 96 { hide() }
+            if hypot(mouse.x - anchorPoint.x, mouse.y - anchorPoint.y) > 96 { hide(animated: true) }
         case .scrollWheel, .keyDown:
             dragStart = nil
-            hide()
+            hide(animated: true)
         default:
             break
         }
@@ -192,15 +237,36 @@ final class SelectionFloatingIconController {
         let size: CGFloat = 28
         let x = min(max(point.x + 12, visible.minX + 8), visible.maxX - size - 8)
         let y = min(max(point.y - size - 12, visible.minY + 8), visible.maxY - size - 8)
+        hideGeneration &+= 1
+        isHiding = false
+        panel.ignoresMouseEvents = false
         panel.setFrame(NSRect(x: x, y: y, width: size, height: size), display: true)
+        panel.alphaValue = 0
         panel.orderFrontRegardless()
+
+        let reduceMotion = Motion.reduceMotion
+        if !reduceMotion, let contentView = panel.contentView, let layer = contentView.layer {
+            let start = Motion.centeredTransform(bounds: contentView.bounds, scale: 0.72, dy: -4)
+            Motion.animateSpringTransform(on: layer, from: start, to: CATransform3DIdentity, spring: .orb, key: "motion.orb.transform")
+        } else if let layer = panel.contentView?.layer {
+            layer.removeAnimation(forKey: "motion.orb.transform")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = reduceMotion ? Motion.Duration.reducedFade : 0.12
+            ctx.timingFunction = Motion.Curve.easeOut
+            panel.animator().alphaValue = 1
+        }
         anchorPoint = point
         pendingContext = context
 
         dismissTask?.cancel()
         dismissTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(3500))
-            if !Task.isCancelled { self?.hide() }
+            if !Task.isCancelled { self?.hide(animated: true) }
         }
     }
 
@@ -245,7 +311,17 @@ private final class OrbPanel: NSPanel {
 private final class OrbButton: NSButton {
     private let icon = NSImageView()
     private var hovered = false {
-        didSet { updateColors() }
+        didSet {
+            guard hovered != oldValue else { return }
+            updateColors(animated: true)
+            updateIconTransform()
+        }
+    }
+    private var pressed = false {
+        didSet {
+            guard pressed != oldValue else { return }
+            updateIconTransform()
+        }
     }
 
     override init(frame frameRect: NSRect) {
@@ -267,7 +343,7 @@ private final class OrbButton: NSButton {
         icon.layer?.masksToBounds = true
         addSubview(icon)
         setAccessibilityLabel("翻译选中文本")
-        updateColors()
+        updateColors(animated: false)
     }
 
     required init?(coder: NSCoder) { fatalError("仅支持代码初始化") }
@@ -281,15 +357,32 @@ private final class OrbButton: NSButton {
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateColors()
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        pressed = flag
     }
 
-    private func updateColors() {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors(animated: false)
+    }
+
+    private func updateIconTransform() {
+        let scale: CGFloat = pressed ? 0.88 : (hovered ? 1.08 : 1.0)
+        let target = Motion.centeredTransform(bounds: icon.bounds, scale: scale)
+        if pressed {
+            Motion.animateTransform(on: icon.layer, to: target, duration: Motion.Duration.press, timing: Motion.Curve.easeOut, key: "motion.orb.icon")
+        } else {
+            Motion.animateSpringTransform(on: icon.layer, to: target, spring: .tactile, key: "motion.orb.icon")
+        }
+    }
+
+    private func updateColors(animated: Bool) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = (hovered ? AppColors.subtle : AppColors.background).cgColor
-            layer?.borderColor = (hovered ? AppColors.text.withAlphaComponent(0.25) : AppColors.outerBorder).cgColor
+            let bg = (hovered ? AppColors.subtle : AppColors.background).cgColor
+            let border = (hovered ? AppColors.text.withAlphaComponent(0.25) : AppColors.outerBorder).cgColor
+            Motion.setBackgroundColor(on: layer, to: bg, animated: animated && window != nil)
+            Motion.setBorderColor(on: layer, to: border, animated: animated && window != nil)
         }
     }
 }

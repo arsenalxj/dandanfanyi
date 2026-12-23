@@ -19,7 +19,7 @@ final class SettingsViewController: NSViewController {
     private let generalPage = NSView()
 
     // 触发页控件（按功能闭环聚合：输入 / 划词 / 截图 OCR）
-    private var recorderButtons: [HotKeyAction: NSButton] = [:]
+    private var recorderButtons: [HotKeyAction: ActionButton] = [:]
     private let conflictLabel = NSTextField(wrappingLabelWithString: "")
     private let accessibilityBadge = MicroPillButton(title: "")
     private let screenRecordingBadge = MicroPillButton(title: "")
@@ -115,6 +115,7 @@ final class SettingsViewController: NSViewController {
 
         addChild(credentialsController)
         for page in [triggersPage, generalPage, credentialsController.view] {
+            page.wantsLayer = true
             page.translatesAutoresizingMaskIntoConstraints = false
             body.addSubview(page)
             NSLayoutConstraint.activate([
@@ -127,7 +128,7 @@ final class SettingsViewController: NSViewController {
 
         buildTriggersPage()
         buildGeneralPage()
-        showTab(.triggers)
+        showTab(.triggers, animated: false)
     }
 
     private func buildTriggersPage() {
@@ -164,6 +165,7 @@ final class SettingsViewController: NSViewController {
         addAppPopup.action = #selector(addExcludedApp)
         addAppPopup.setAccessibilityIdentifier("addExcludedApp")
 
+        blacklistHeaderRow.wantsLayer = true
         blacklistHeaderRow.orientation = .horizontal
         blacklistHeaderRow.alignment = .centerY
         blacklistHeaderRow.spacing = 8
@@ -171,6 +173,7 @@ final class SettingsViewController: NSViewController {
         blacklistHeaderRow.addArrangedSubview(NSView())
         blacklistHeaderRow.addArrangedSubview(addAppPopup)
 
+        blacklistStack.wantsLayer = true
         blacklistStack.orientation = .vertical
         blacklistStack.alignment = .leading
         blacklistStack.spacing = 6
@@ -260,8 +263,8 @@ final class SettingsViewController: NSViewController {
         embedTop(stack, in: generalPage)
     }
 
-    private func makeRecorderButton(for action: HotKeyAction) -> NSButton {
-        let btn = NSButton(title: "", target: self, action: #selector(beginRecording(_:)))
+    private func makeRecorderButton(for action: HotKeyAction) -> ActionButton {
+        let btn = ActionButton(title: "", target: self, action: #selector(beginRecording(_:)))
         Style.button(btn)
         btn.font = .systemFont(ofSize: 12, weight: .medium)
         btn.tag = HotKeyAction.allCases.firstIndex(of: action) ?? 0
@@ -283,13 +286,24 @@ final class SettingsViewController: NSViewController {
         super.viewWillDisappear()
     }
 
-    func showTab(_ tab: Tab) {
+    func showTab(_ tab: Tab, animated: Bool = true) {
         _ = view
+        let previousIndex = tabs.selectedIndex
         stopRecording()
-        tabs.select(tab.rawValue)
+        tabs.select(tab.rawValue, animated: animated)
         triggersPage.isHidden = tab != .triggers
         generalPage.isHidden = tab != .general
         credentialsController.view.isHidden = tab != .services
+        if animated, previousIndex != tab.rawValue, view.window?.isVisible == true {
+            let activePage: NSView
+            switch tab {
+            case .triggers: activePage = triggersPage
+            case .general: activePage = generalPage
+            case .services: activePage = credentialsController.view
+            }
+            let dx: CGFloat = tab.rawValue > previousIndex ? 10 : -10
+            Motion.animateReveal(layer: activePage.layer, dx: dx, dy: 0, duration: Motion.Duration.contentFade)
+        }
         refreshAll()
         if tab == .triggers, view.window != nil {
             startPermissionPollingIfNeeded()
@@ -420,7 +434,13 @@ final class SettingsViewController: NSViewController {
     private func refreshTriggers() {
         for action in HotKeyAction.allCases {
             guard let btn = recorderButtons[action] else { continue }
-            btn.title = recordingAction == action ? "请按键" : hotKeyManager.shortcut(for: action).displayName
+            let isRec = recordingAction == action
+            let nextTitle = isRec ? "请按键" : hotKeyManager.shortcut(for: action).displayName
+            if btn.title != nextTitle, view.window?.isVisible == true {
+                Motion.crossfade(layer: btn.layer, duration: 0.12)
+            }
+            btn.title = nextTitle
+            btn.isRecordingPulse = isRec
             btn.needsDisplay = true
         }
 
@@ -445,9 +465,14 @@ final class SettingsViewController: NSViewController {
         conflictLabel.isHidden = notices.isEmpty
 
         let orbOn = preferences.floatingOrbEnabled
+        let wasBlacklistHidden = blacklistHeaderRow.isHidden
         floatingOrbSwitch.state = orbOn ? .on : .off
         blacklistHeaderRow.isHidden = !orbOn
         blacklistStack.isHidden = !orbOn
+        if wasBlacklistHidden && orbOn && view.window?.isVisible == true {
+            Motion.animateReveal(layer: blacklistHeaderRow.layer, dx: 0, dy: -4, duration: 0.15)
+            Motion.animateReveal(layer: blacklistStack.layer, dx: 0, dy: -4, duration: 0.15)
+        }
     }
 
     private func refreshBlacklist() {

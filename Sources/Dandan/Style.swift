@@ -66,6 +66,7 @@ enum Style {
         cell.alignment = .center
         button.cell = cell
         button.isBordered = false
+        button.wantsLayer = true
         button.clipsToBounds = true
         button.font = .systemFont(ofSize: 12, weight: primary ? .semibold : .medium)
         button.translatesAutoresizingMaskIntoConstraints = false
@@ -142,10 +143,18 @@ final class HairlineView: NSView {
 @MainActor
 final class IconButton: NSButton {
     var activeState = false {
-        didSet { updateAppearance() }
+        didSet {
+            let changed = activeState != oldValue
+            updateAppearance(animated: changed && window != nil)
+            if changed, window != nil {
+                Motion.animatePop(layer: glyphView.layer, bounds: glyphView.bounds, fromScale: 0.84)
+            }
+        }
     }
     private var hovered = false {
-        didSet { updateAppearance() }
+        didSet {
+            if hovered != oldValue { updateAppearance(animated: true) }
+        }
     }
     private let glyphView = NSImageView()
 
@@ -163,6 +172,7 @@ final class IconButton: NSButton {
         widthAnchor.constraint(equalToConstant: 26).isActive = true
         heightAnchor.constraint(equalToConstant: 26).isActive = true
 
+        glyphView.wantsLayer = true
         glyphView.imageScaling = .scaleProportionallyDown
         glyphView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(glyphView)
@@ -173,7 +183,7 @@ final class IconButton: NSButton {
             glyphView.heightAnchor.constraint(equalToConstant: 14)
         ])
         setSymbol(symbol)
-        updateAppearance()
+        updateAppearance(animated: false)
     }
 
     required init?(coder: NSCoder) { fatalError("仅支持代码初始化") }
@@ -184,6 +194,9 @@ final class IconButton: NSButton {
         let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
         let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
         img?.isTemplate = true
+        if glyphView.image != nil, window != nil {
+            Motion.crossfade(layer: glyphView.layer, duration: 0.12)
+        }
         glyphView.image = img
     }
 
@@ -196,21 +209,130 @@ final class IconButton: NSButton {
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
 
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        guard isEnabled else { return }
+        if flag {
+            let pressed = Motion.centeredTransform(bounds: glyphView.bounds, scale: 0.86)
+            Motion.animateTransform(on: glyphView.layer, to: pressed, duration: Motion.Duration.press, timing: Motion.Curve.easeOut, key: "motion.press")
+        } else {
+            Motion.animateSpringTransform(on: glyphView.layer, to: CATransform3DIdentity, spring: .tactile, key: "motion.press")
+        }
+    }
+
     override var isEnabled: Bool {
-        didSet { updateAppearance() }
+        didSet { updateAppearance(animated: false) }
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateAppearance()
+        updateAppearance(animated: false)
     }
 
-    private func updateAppearance() {
+    private func updateAppearance(animated: Bool) {
         alphaValue = isEnabled ? 1.0 : 0.32
         glyphView.contentTintColor = (activeState || hovered) && isEnabled ? AppColors.text : AppColors.secondaryText
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = ((activeState || hovered) && isEnabled ? AppColors.subtle : .clear).cgColor
+            let bg = ((activeState || hovered) && isEnabled ? AppColors.subtle : .clear).cgColor
+            Motion.setBackgroundColor(on: layer, to: bg, animated: animated && window != nil)
         }
+    }
+}
+
+@MainActor
+final class ActionButton: NSButton {
+    private var hovered = false {
+        didSet {
+            guard hovered != oldValue else { return }
+            (cell as? ActionCell)?.isHovered = hovered
+            if window != nil {
+                Motion.crossfade(layer: layer, duration: Motion.Duration.hover)
+            }
+            needsDisplay = true
+        }
+    }
+
+    var isRecordingPulse = false {
+        didSet {
+            guard isRecordingPulse != oldValue else { return }
+            updateRecordingPulse()
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    convenience init(title: String, target: AnyObject? = nil, action: Selector? = nil) {
+        self.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+    }
+
+    required init?(coder: NSCoder) { fatalError("仅支持代码初始化") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
+        hovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+    }
+
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        guard isEnabled else { return }
+        if flag {
+            let pressed = Motion.centeredTransform(bounds: bounds, scale: 0.965)
+            Motion.animateTransform(on: layer, to: pressed, duration: Motion.Duration.press, timing: Motion.Curve.easeOut, key: "motion.press")
+        } else {
+            Motion.animateSpringTransform(on: layer, to: CATransform3DIdentity, spring: .tactile, key: "motion.press")
+        }
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            if !isEnabled { hovered = false }
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateRecordingPulse()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        layer?.removeAnimation(forKey: "motion.recordPulse")
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updateRecordingPulse()
+    }
+
+    private func updateRecordingPulse() {
+        layer?.removeAnimation(forKey: "motion.recordPulse")
+        (cell as? ActionCell)?.isRecording = isRecordingPulse
+        needsDisplay = true
+        guard isRecordingPulse, window != nil, !isHidden, !Motion.reduceMotion else { return }
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = Float(1.0)
+        anim.toValue = Float(0.62)
+        anim.duration = Motion.Duration.pulseHalf
+        anim.autoreverses = true
+        anim.repeatCount = .infinity
+        anim.timingFunction = Motion.Curve.easeInOut
+        layer?.add(anim, forKey: "motion.recordPulse")
     }
 }
 
@@ -219,16 +341,60 @@ final class PillButton: NSButton {
     var locked = false {
         didSet { needsDisplay = true }
     }
+    private var hovered = false {
+        didSet {
+            guard hovered != oldValue else { return }
+            if window != nil { Motion.crossfade(layer: layer, duration: Motion.Duration.hover) }
+            needsDisplay = true
+        }
+    }
 
     init(title: String) {
         super.init(frame: .zero)
         self.title = title
         isBordered = false
+        wantsLayer = true
         clipsToBounds = true
         font = .systemFont(ofSize: 11.5, weight: .medium)
     }
 
     required init?(coder: NSCoder) { fatalError("仅支持代码初始化") }
+
+    func pulseFlip() {
+        guard window != nil else { return }
+        Motion.crossfade(layer: layer, duration: 0.12)
+        Motion.animatePop(layer: layer, bounds: bounds, fromScale: 0.93)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
+        hovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+    }
+
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        guard isEnabled else { return }
+        if flag {
+            let pressed = Motion.centeredTransform(bounds: bounds, scale: 0.95)
+            Motion.animateTransform(on: layer, to: pressed, duration: Motion.Duration.press, timing: Motion.Curve.easeOut, key: "motion.press")
+        } else {
+            Motion.animateSpringTransform(on: layer, to: CATransform3DIdentity, spring: .tactile, key: "motion.press")
+        }
+    }
+
+    override var isEnabled: Bool {
+        didSet { if !isEnabled { hovered = false } }
+    }
 
     override var intrinsicContentSize: NSSize {
         let text = (title as NSString).size(withAttributes: [.font: font ?? NSFont.systemFont(ofSize: 11.5, weight: .medium)])
@@ -238,7 +404,7 @@ final class PillButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
-        AppColors.subtle.setFill()
+        (hovered && isEnabled ? AppColors.separator : AppColors.subtle).setFill()
         path.fill()
         if locked {
             AppColors.text.setStroke()
@@ -265,12 +431,16 @@ final class PillButton: NSButton {
     }
 }
 
-/// 方案二极简单色分段标签栏（去系统亮蓝）。
+/// 方案二极简单色分段标签栏（去系统亮蓝），带弹簧滑动选中胶囊。
 @MainActor
 final class MonochromeTabBar: NSView {
     var onSelect: ((Int) -> Void)?
     private(set) var selectedIndex: Int = 0
-    private var buttons: [NSButton] = []
+    private var buttons: [TabButton] = []
+    private let thumbView = NSView()
+    private let stack = NSStackView()
+    private var hasLaidOutThumb = false
+    private var lastLaidOutBounds: CGRect = .zero
 
     init(labels: [String]) {
         super.init(frame: .zero)
@@ -280,7 +450,13 @@ final class MonochromeTabBar: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: 30).isActive = true
 
-        let stack = NSStackView()
+        thumbView.wantsLayer = true
+        thumbView.layer?.cornerRadius = 6
+        thumbView.layer?.shadowOpacity = 0.08
+        thumbView.layer?.shadowRadius = 2
+        thumbView.layer?.shadowOffset = CGSize(width: 0, height: -1)
+        addSubview(thumbView)
+
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.distribution = .fillEqually
@@ -295,7 +471,7 @@ final class MonochromeTabBar: NSView {
         ])
 
         for (index, label) in labels.enumerated() {
-            let btn = NSButton(title: label, target: self, action: #selector(tapped(_:)))
+            let btn = TabButton(title: label, target: self, action: #selector(tapped(_:)))
             btn.tag = index
             btn.isBordered = false
             btn.font = .systemFont(ofSize: 12, weight: .medium)
@@ -303,55 +479,148 @@ final class MonochromeTabBar: NSView {
             btn.layer?.cornerRadius = 6
             btn.translatesAutoresizingMaskIntoConstraints = false
             btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            btn.onHoverChanged = { [weak self] in self?.updateButtonColors(animated: true) }
             buttons.append(btn)
             stack.addArrangedSubview(btn)
         }
-        updateAppearance()
+        updateAppearance(animated: false)
     }
 
     required init?(coder: NSCoder) { fatalError("仅支持代码初始化") }
 
-    func select(_ index: Int) {
+    func select(_ index: Int, animated: Bool = true) {
         guard index >= 0, index < buttons.count else { return }
+        let changed = selectedIndex != index
         selectedIndex = index
-        updateAppearance()
+        updateButtonColors(animated: animated && changed)
+        positionThumb(animated: animated && changed && hasLaidOutThumb && window != nil)
     }
 
     @objc private func tapped(_ sender: NSButton) {
-        select(sender.tag)
-        onSelect?(sender.tag)
+        let changed = sender.tag != selectedIndex
+        select(sender.tag, animated: true)
+        if changed { onSelect?(sender.tag) }
+    }
+
+    override func layout() {
+        super.layout()
+        if !hasLaidOutThumb || bounds != lastLaidOutBounds {
+            positionThumb(animated: false)
+            if bounds.width > 0 {
+                hasLaidOutThumb = true
+                lastLaidOutBounds = bounds
+            }
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateAppearance()
+        updateAppearance(animated: false)
     }
 
-    private func updateAppearance() {
+    private func targetThumbFrame() -> NSRect {
+        guard !buttons.isEmpty, selectedIndex >= 0, selectedIndex < buttons.count,
+              bounds.width > 6, bounds.height > 6 else { return .zero }
+        let count = CGFloat(buttons.count)
+        let inset: CGFloat = 3
+        let spacing: CGFloat = 2
+        let innerWidth = bounds.width - inset * 2
+        let innerHeight = bounds.height - inset * 2
+        let itemWidth = (innerWidth - spacing * (count - 1)) / count
+        let x = inset + CGFloat(selectedIndex) * (itemWidth + spacing)
+        return NSRect(x: x, y: inset, width: itemWidth, height: innerHeight)
+    }
+
+    private func positionThumb(animated: Bool) {
+        let target = targetThumbFrame()
+        guard target.width > 0, target.height > 0 else { return }
+        guard animated, !Motion.reduceMotion, let thumbLayer = thumbView.layer else {
+            thumbView.layer?.removeAnimation(forKey: "motion.thumb.pos")
+            thumbView.layer?.removeAnimation(forKey: "motion.thumb.bounds")
+            thumbView.frame = target
+            return
+        }
+        let fromPos = thumbLayer.presentation()?.position ?? thumbLayer.position
+        let fromBounds = thumbLayer.presentation()?.bounds ?? thumbLayer.bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        thumbView.frame = target
+        CATransaction.commit()
+        let toPos = thumbLayer.position
+        let toBounds = thumbLayer.bounds
+
+        let posAnim = Motion.SpringSpec.snappy.makeAnimation(keyPath: "position")
+        posAnim.fromValue = NSValue(point: fromPos)
+        posAnim.toValue = NSValue(point: toPos)
+        thumbLayer.add(posAnim, forKey: "motion.thumb.pos")
+
+        if abs(fromBounds.width - toBounds.width) > 0.5 {
+            let boundsAnim = Motion.SpringSpec.snappy.makeAnimation(keyPath: "bounds")
+            boundsAnim.fromValue = NSValue(rect: fromBounds)
+            boundsAnim.toValue = NSValue(rect: toBounds)
+            thumbLayer.add(boundsAnim, forKey: "motion.thumb.bounds")
+        }
+    }
+
+    private func updateAppearance(animated: Bool) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = AppColors.subtle.cgColor
+            thumbView.layer?.backgroundColor = AppColors.background.cgColor
+            thumbView.layer?.shadowColor = NSColor.black.cgColor
+        }
+        updateButtonColors(animated: animated)
+    }
+
+    private func updateButtonColors(animated: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
             for (index, btn) in buttons.enumerated() {
                 let active = index == selectedIndex
-                btn.contentTintColor = active ? AppColors.text : AppColors.secondaryText
-                btn.layer?.backgroundColor = (active ? AppColors.background : .clear).cgColor
-                btn.layer?.shadowOpacity = active ? 0.08 : 0
-                btn.layer?.shadowRadius = 2
-                btn.layer?.shadowOffset = CGSize(width: 0, height: -1)
+                if animated, window != nil {
+                    Motion.crossfade(layer: btn.layer, duration: Motion.Duration.hover)
+                }
+                btn.contentTintColor = (active || btn.isHovered) ? AppColors.text : AppColors.secondaryText
             }
         }
     }
 }
 
 @MainActor
+private final class TabButton: NSButton {
+    var onHoverChanged: (() -> Void)?
+    private(set) var isHovered = false
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        onHoverChanged?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        onHoverChanged?()
+    }
+}
+
+@MainActor
 final class MicroPillButton: NSButton {
     private var hovered = false {
-        didSet { needsDisplay = true }
+        didSet {
+            guard hovered != oldValue else { return }
+            if window != nil { Motion.crossfade(layer: layer, duration: Motion.Duration.hover) }
+            needsDisplay = true
+        }
     }
 
     init(title: String = "") {
         super.init(frame: .zero)
         self.title = title
         isBordered = false
+        wantsLayer = true
         clipsToBounds = true
         font = .systemFont(ofSize: 11, weight: .medium)
         translatesAutoresizingMaskIntoConstraints = false
@@ -381,6 +650,17 @@ final class MicroPillButton: NSButton {
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
 
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        guard isEnabled else { return }
+        if flag {
+            let pressed = Motion.centeredTransform(bounds: bounds, scale: 0.95)
+            Motion.animateTransform(on: layer, to: pressed, duration: Motion.Duration.press, timing: Motion.Curve.easeOut, key: "motion.press")
+        } else {
+            Motion.animateSpringTransform(on: layer, to: CATransform3DIdentity, spring: .tactile, key: "motion.press")
+        }
+    }
+
     override var contentTintColor: NSColor? {
         didSet { needsDisplay = true }
     }
@@ -408,6 +688,8 @@ final class MicroPillButton: NSButton {
 @MainActor
 private final class ActionCell: NSButtonCell {
     var primary = false
+    var isHovered = false
+    var isRecording = false
 
     private func formattedTitle() -> NSAttributedString {
         let color = primary ? AppColors.onAccent : (isEnabled ? AppColors.text : AppColors.secondaryText)
@@ -438,14 +720,23 @@ private final class ActionCell: NSButtonCell {
 
     override func draw(withFrame frame: NSRect, in view: NSView) {
         let path = NSBezierPath(roundedRect: frame.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
-        let fill = primary ? AppColors.accent : (isHighlighted ? AppColors.subtle : AppColors.background)
-        fill.withAlphaComponent(isEnabled ? (isHighlighted ? 0.85 : 1) : (primary ? 0.35 : 0.65)).setFill()
+        let fill: NSColor
+        let alpha: CGFloat
+        if primary {
+            fill = AppColors.accent
+            alpha = isEnabled ? (isHighlighted ? 0.82 : (isHovered ? 0.90 : 1)) : 0.35
+        } else {
+            fill = (isHighlighted || isHovered || isRecording) ? AppColors.subtle : AppColors.background
+            alpha = isEnabled ? (isHighlighted ? 0.88 : 1) : 0.65
+        }
+        fill.withAlphaComponent(alpha).setFill()
         path.fill()
         if !primary {
-            let border = AppColors.controlBorder.usingColorSpace(.sRGB) ?? AppColors.controlBorder
+            let baseBorder = isRecording ? AppColors.text : AppColors.controlBorder
+            let border = baseBorder.usingColorSpace(.sRGB) ?? baseBorder
             let stroke = isEnabled ? border : border.withAlphaComponent(border.alphaComponent * 0.6)
             stroke.setStroke()
-            path.lineWidth = 1
+            path.lineWidth = isRecording ? 1.2 : 1
             path.stroke()
         }
         let text = formattedTitle()

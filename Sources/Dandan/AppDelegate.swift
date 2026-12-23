@@ -379,17 +379,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         translator?.saveEditorSelection()
         translator?.pauseTimersOnHide()
         if credentials == nil, loadTask == nil { loadCredentials() }
-        pages?.display(settings)
-        settings.showTab(tab)
-        panelController?.updateHeight(460, animated: true)
+        let animate = panelController?.isVisible == true
+        pages?.display(settings, transition: animate ? .forward : .none)
+        settings.showTab(tab, animated: false)
+        panelController?.updateHeight(460, animated: animate)
         settings.focusFirstField()
     }
 
     private func showTranslation() {
         settings?.stopInteractions()
         guard let translator else { return }
-        pages?.display(translator)
-        panelController?.updateHeight(translationHeight, animated: true)
+        let animate = panelController?.isVisible == true && pages?.current === settings
+        pages?.display(translator, transition: animate ? .backward : .none)
+        panelController?.updateHeight(translationHeight, animated: animate)
         translator.restoreFocus()
     }
 
@@ -454,18 +456,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @MainActor
 private final class PanelPages: NSViewController {
+    enum PageTransition { case none, forward, backward }
+
     private(set) var current: NSViewController?
+    private weak var outgoingView: NSView?
+    private var transitionGeneration: UInt64 = 0
 
     override func loadView() {
         view = NSView(frame: NSRect(x: 0, y: 0, width: FloatingPanelLayout.panelWidth, height: 268))
+        view.wantsLayer = true
     }
 
-    func display(_ controller: NSViewController) {
+    func display(_ controller: NSViewController, transition: PageTransition = .none) {
         guard current !== controller else { return }
-        current?.view.removeFromSuperview()
-        current?.removeFromParent()
+        transitionGeneration &+= 1
+        let gen = transitionGeneration
+
+        if let stale = outgoingView {
+            resetViewState(stale)
+            stale.removeFromSuperview()
+            outgoingView = nil
+        }
+
+        let previous = current
+        let previousView = previous?.view
+        let shouldAnimate = transition != .none && previousView != nil && view.window?.isVisible == true
+
+        previous?.removeFromParent()
+        if !shouldAnimate {
+            previousView?.removeFromSuperview()
+        }
+
         addChild(controller)
         let child = controller.view
+        child.wantsLayer = true
+        resetViewState(child)
         child.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(child)
         NSLayoutConstraint.activate([
@@ -475,5 +500,56 @@ private final class PanelPages: NSViewController {
             child.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
         current = controller
+
+        guard shouldAnimate, let oldView = previousView else { return }
+        oldView.wantsLayer = true
+        outgoingView = oldView
+        view.layoutSubtreeIfNeeded()
+
+        let reduceMotion = Motion.reduceMotion
+        let duration = reduceMotion ? Motion.Duration.reducedFade : Motion.Duration.pageSwitch
+        let shiftIn: CGFloat = reduceMotion ? 0 : (transition == .forward ? 16 : -16)
+        let shiftOut: CGFloat = reduceMotion ? 0 : (transition == .forward ? -10 : 10)
+
+        if let newLayer = child.layer {
+            Motion.animateReveal(layer: newLayer, dx: shiftIn, dy: 0, duration: duration)
+        }
+        if !reduceMotion, let oldLayer = oldView.layer {
+            Motion.animateTransform(
+                on: oldLayer,
+                to: CATransform3DMakeTranslation(shiftOut, 0, 0),
+                duration: duration,
+                timing: Motion.Curve.easeOut,
+                key: "motion.page.out"
+            )
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = Motion.Curve.easeOut
+            oldView.animator().alphaValue = 0
+        }, completionHandler: { [weak self, weak oldView] in
+            MainActor.assumeIsolated {
+                guard let self, self.transitionGeneration == gen, let oldView else { return }
+                if self.current?.view !== oldView {
+                    oldView.removeFromSuperview()
+                }
+                self.resetViewState(oldView)
+                if self.outgoingView === oldView { self.outgoingView = nil }
+            }
+        })
+    }
+
+    private func resetViewState(_ target: NSView) {
+        target.alphaValue = 1
+        if let layer = target.layer {
+            layer.removeAnimation(forKey: "motion.page.out")
+            layer.removeAnimation(forKey: "motion.reveal.opacity")
+            layer.removeAnimation(forKey: "motion.reveal.transform")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
     }
 }

@@ -14,7 +14,7 @@ final class CredentialsViewController: NSViewController {
     private let machine = ServiceSection()
     private let ai = ServiceSection()
     private let loadMessage = NSTextField(wrappingLabelWithString: "正在读取钥匙串…")
-    private let retryButton = NSButton(title: "重新读取", target: nil, action: nil)
+    private let retryButton = ActionButton(title: "重新读取")
     private var credentials = APICredentials()
     private var ready = false
     private var loading = true
@@ -111,8 +111,10 @@ final class CredentialsViewController: NSViewController {
         heading.font = .systemFont(ofSize: 12, weight: .semibold)
         heading.textColor = AppColors.text
 
+        section.status.wantsLayer = true
         section.status.font = .systemFont(ofSize: 11)
         section.status.setAccessibilityIdentifier("\(prefix)CredentialStatus")
+        section.message.wantsLayer = true
         section.message.font = .systemFont(ofSize: 11)
         section.message.setAccessibilityIdentifier("\(prefix)CredentialMessage")
 
@@ -152,6 +154,7 @@ final class CredentialsViewController: NSViewController {
         warning.font = .systemFont(ofSize: 11)
         warning.textColor = AppColors.warning
 
+        section.confirmation.wantsLayer = true
         section.confirmation.orientation = .vertical
         section.confirmation.alignment = .leading
         section.confirmation.spacing = 6
@@ -225,7 +228,11 @@ final class CredentialsViewController: NSViewController {
             section.status.textColor = complete && ready ? AppColors.success : AppColors.warning
             section.save.isEnabled = ready && !saving && !section.confirmingRemoval
             section.remove.isEnabled = ready && !saving && hasCredentials(for: service) && !section.confirmingRemoval
+            let wasConfirmHidden = section.confirmation.isHidden
             section.confirmation.isHidden = !section.confirmingRemoval
+            if wasConfirmHidden && section.confirmingRemoval && view.window?.isVisible == true {
+                Motion.animateReveal(layer: section.confirmation.layer, dx: 0, dy: -4, duration: 0.14)
+            }
             section.confirm.isEnabled = ready && !saving
             section.cancel.isEnabled = !saving
             section.message.isHidden = section.message.stringValue.isEmpty
@@ -329,14 +336,17 @@ final class CredentialsViewController: NSViewController {
 private final class ServiceSection {
     let status = NSTextField(labelWithString: "")
     let message = NSTextField(wrappingLabelWithString: "")
-    let save = NSButton(title: "保存", target: nil, action: nil)
+    let save = ActionButton(title: "保存")
     let remove = NSButton(title: "移除", target: nil, action: nil)
-    let confirm = NSButton(title: "确认移除", target: nil, action: nil)
-    let cancel = NSButton(title: "取消", target: nil, action: nil)
+    let confirm = ActionButton(title: "确认移除")
+    let cancel = ActionButton(title: "取消")
     let confirmation = NSStackView()
     var confirmingRemoval = false
 
     func setMessage(_ text: String, error: Bool = false) {
+        if message.stringValue != text, message.window?.isVisible == true {
+            Motion.crossfade(layer: message.layer, duration: 0.12)
+        }
         message.stringValue = text
         message.textColor = error ? AppColors.error : AppColors.secondaryText
     }
