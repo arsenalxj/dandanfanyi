@@ -98,8 +98,6 @@ public:
 private:
     static LRESULT CALLBACK wndProcStatic(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT wndProc(UINT msg, WPARAM wParam, LPARAM lParam);
-    LRESULT editSubclassProc(HWND hEdit, UINT msg, WPARAM wParam, LPARAM lParam, bool isSource);
-
     void initRendering();
     void destroyRendering();
     void ensureSwapChainSize(int wPx, int hPx);
