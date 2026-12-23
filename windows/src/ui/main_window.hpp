@@ -28,6 +28,7 @@ class MainWindow {
 public:
     MainWindow();
     ~MainWindow();
+    LRESULT editSubclassProc(HWND hEdit, UINT msg, WPARAM wParam, LPARAM lParam, bool isSource);
     MainWindow(const MainWindow&) = delete;
 
     bool create(HINSTANCE inst);

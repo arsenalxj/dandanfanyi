@@ -213,6 +213,7 @@ struct LocalDictionary::Impl {
     }
 };
 
+LocalDictionary::LocalDictionary() = default;
 LocalDictionary::~LocalDictionary() = default;
 
 void LocalDictionary::close() {

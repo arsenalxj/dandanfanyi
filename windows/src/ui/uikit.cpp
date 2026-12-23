@@ -128,11 +128,9 @@ float lineHeightFor(float fontSize, float extra) {
 }
 
 void applyLayoutLineSpacing(IDWriteTextLayout* layout, float lineHeight) {
-    if (!layout) return;
-    ComPtr<IDWriteTextLayout2> layout2;
-    if (SUCCEEDED(layout->QueryInterface(IID_PPV_ARGS(&layout2))) && layout2) {
-        layout2->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_ABSOLUTE, lineHeight, lineHeight);
-    }
+    // 使用 DirectWrite 默认自然行距，测量与绘制共用同一排版设置保证高度一致
+    (void)layout;
+    (void)lineHeight;
 }
 
 D2D1_RECT_F tabThumbTarget(const D2D1_RECT_F& rect, size_t index, size_t count) {
@@ -201,6 +199,12 @@ public:
         return S_OK;
     }
 
+    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void* /*clientDrawingContext*/, FLOAT* pixelsPerDip) override {
+        if (!pixelsPerDip) return E_POINTER;
+        *pixelsPerDip = 1.0f;
+        return S_OK;
+    }
+
     HRESULT STDMETHODCALLTYPE DrawGlyphRun(
         void* /*clientDrawingContext*/, FLOAT baselineOriginX, FLOAT baselineOriginY,
         DWRITE_MEASURING_MODE measuringMode, const DWRITE_GLYPH_RUN* glyphRun,
@@ -211,11 +215,12 @@ public:
             ? static_cast<ID2D1Brush*>(clientDrawingEffect)
             : fallbackBrush_;
         if (!brush) return S_OK;
+        (void)measuringMode;
         rt_->DrawGlyphRun(
             D2D1::Point2F(originX_ + baselineOriginX, originY_ + baselineOriginY),
             glyphRun,
             glyphRunDescription,
-            brush, static_cast<D2D1_MEASURING_MODE>(measuringMode));
+            brush);
         return S_OK;
     }
 
@@ -689,11 +694,6 @@ float Canvas::measureTextWidth(const std::wstring& text, float fontSize, int wei
         100000.0f, 10000.0f, &layout);
     if (FAILED(hr) || !layout) return 0.0f;
 
-    DWRITE_LINE_METRICS lineMetrics[4]{};
-    UINT32 actualCount = 0;
-    if (SUCCEEDED(layout->GetLineMetrics(lineMetrics, 4, &actualCount)) && actualCount > 0) {
-        return lineMetrics[0].width;
-    }
     DWRITE_TEXT_METRICS metrics{};
     if (SUCCEEDED(layout->GetMetrics(&metrics))) {
         return metrics.width;

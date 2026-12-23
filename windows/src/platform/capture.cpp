@@ -25,6 +25,7 @@
 // WinRT OCR
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.Ocr.h>
@@ -125,9 +126,6 @@ bool readSelectionFromElement(IUIAutomation* uia, Microsoft::WRL::ComPtr<IUIAuto
         if (!walker) break;
         Microsoft::WRL::ComPtr<IUIAutomationElement> parent;
         if (FAILED(walker->GetParentElement(node.Get(), &parent)) || !parent) break;
-        CONTROLTYPEID ct = UIA_PaneControlTypeId;
-        node->get_CurrentControlType(&ct);
-        if (ct == UIA_WindowControlTypeId || ct == UIA_DesktopControlTypeId) break;
         node = parent;
     }
     return false;

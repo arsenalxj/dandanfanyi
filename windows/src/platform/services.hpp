@@ -18,7 +18,7 @@ struct LookupResult {
 // 只读 ECDICT SQLite 查询（动态加载系统 winsqlite3.dll），非线程安全，统一在主线程调用
 class LocalDictionary {
 public:
-    LocalDictionary() = default;
+    LocalDictionary();
     ~LocalDictionary();
     LocalDictionary(const LocalDictionary&) = delete;
     LocalDictionary& operator=(const LocalDictionary&) = delete;
