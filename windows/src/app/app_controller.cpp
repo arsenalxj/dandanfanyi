@@ -424,7 +424,7 @@ void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool
     // 离屏测量精确首选高度
     float targetDip = prevPrefH;
     if (!showingSettings_) {
-        mainView_.model.sourceText = wideToUtf8(window_.sourceTextWide());
+        mainView_.model.sourceText = window_.sourceTextWide();
         targetDip = mainView_.layout(*measureCanvas_, motion::nowSeconds());
     }
     targetDip = std::min(std::max(220.0f, std::ceil(targetDip)), maxHeightDip);
@@ -442,8 +442,8 @@ void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool
     if (kind == PlacementKind::trayBelow) {
         // 托盘图标精确矩形（Shell_NotifyIconGetRect），Windows 任务栏在底部时浮窗弹在图标上方留 6 DIP
         NOTIFYICONIDENTIFIER nii{sizeof(NOTIFYICONIDENTIFIER)};
-        nii.hWnd = nid_.hWnd;
-        nii.uID = nid_.uID;
+        nii.hWnd = trayData_.hWnd;
+        nii.uID = trayData_.uID;
         RECT iconRect{};
         bool gotRect = (SHELL_NotifyIconGetRect(&nii, &iconRect) == S_OK);
         POINT cursor{};
@@ -460,8 +460,8 @@ void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool
             yPx = iconRect.top - gapPx - heightPx; // 任务栏在底部：弹在上方
         }
     } else if (kind == PlacementKind::centerTop) {
-        float topOffsetDip = std::max(48.0f, std::floor(((work.bottom - work.top) / scale) * 0.18f));
-        xPx = static_cast<int>(((work.left + work.right) / 2) - widthPx / 2);
+        float topOffsetDip = std::max(48.0f, std::floor((static_cast<float>(work.bottom - work.top) / scale) * 0.18f));
+        xPx = static_cast<int>((static_cast<double>(work.left + work.right) / 2.0) - widthPx / 2.0);
         // Mac topY = maxY - topOffset（Mac y 向上 maxY 为屏幕顶），映射到 Windows 顶边 = work.top + topOffset：
         yPx = static_cast<int>(work.top + topOffsetDip * scale);
     } else { // nearPoint：光标右下 12 DIP 就近弹出，靠边翻转
@@ -478,11 +478,11 @@ void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool
     }
 
     // 钳制到当前显示器工作区内（至少保留边距）
-    int minX = work.left + marginPx;
-    int maxX = std::max(minX, work.right - widthPx - marginPx);
+    int minX = static_cast<int>(work.left) + marginPx;
+    int maxX = std::max(minX, static_cast<int>(work.right) - widthPx - marginPx);
     xPx = std::min(std::max(xPx, minX), maxX);
-    int minY = work.top + marginPx;
-    int maxY = std::max(minY, work.bottom - heightPx - marginPx);
+    int minY = static_cast<int>(work.top) + marginPx;
+    int maxY = std::max(minY, static_cast<int>(work.bottom) - heightPx - marginPx);
     yPx = std::min(std::max(yPx, minY), maxY);
 
     if (keepPositionIfPinned && isPinned_ && alreadyVisible) {
@@ -1619,7 +1619,7 @@ void AppController::updateTrayTooltip() {
                    + L" 唤起 · " + settings_.hotkey(HotKeyAction::translateSelection).displayName()
                    + L" 划词 · " + settings_.hotkey(HotKeyAction::translateScreenshot).displayName()
                    + L" 截图";
-    wcsncpy_s(trayData_.szTip, t.c_str(), _TRUNCATE);
+    wcsncpy_s(trayData_.szTip, static_cast<rsize_t>(std::size(trayData_.szTip)), t.c_str(), _TRUNCATE);
     trayData_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     if (trayAdded_) Shell_NotifyIconW(NIM_MODIFY, &trayData_);
 }

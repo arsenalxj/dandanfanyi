@@ -1,6 +1,7 @@
 #pragma once
 // 应用主控制器：串接浮窗视图、设置三栏、词库、网络、历史、快捷键、划词、浮标、截图 OCR 与凭据
 #include <windows.h>
+#include <shellapi.h>
 #include <memory>
 #include <string>
 #include "../core/core.hpp"

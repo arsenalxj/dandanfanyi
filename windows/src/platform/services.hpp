@@ -94,10 +94,10 @@ public:
 // WinHTTP 请求句柄：cancel() 可从主线程调用中止后台阻塞请求；析构自动取消
 class WinHttpRequest {
 public:
+    struct State; // 放 public 允许内部辅助函数按类型引用（字段仍封装在 cpp 内）
     void cancel();
 private:
     friend class WinHttpClient;
-    struct State;
     std::shared_ptr<State> state_;
 };
 

@@ -10,7 +10,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 if(MSVC)
     add_compile_options(/utf-8 /W3 /EHsc /bigobj /permissive- /Zc:__cplusplus)
-    add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 endif()
 
 # 纯 C++20 核心库（零 Win32 依赖）
@@ -38,6 +38,6 @@ target_link_libraries(Dandan PRIVATE
     dandan_core
     d2d1 dwrite dcomp dxgi dwmapi windowscodecs
     winhttp advapi32 user32 gdi32 ole32 oleaut32 uuid shlwapi shell32
-    uiautomationcore comctl32 windowsapp runtimeobject
+    uiautomationcore oleacc comctl32 windowsapp runtimeobject
 )
 target_link_options(Dandan PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/app.manifest")

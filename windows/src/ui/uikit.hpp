@@ -270,11 +270,11 @@ public:
     bool on = false;
     bool enabled = true;
     bool visible = true;
-    bool small = true; // small=28x18，非 small=38x22
+    bool compact = true; // compact=28x18（原名 small 与 Windows rpcndr.h 宏冲突），非 compact=38x22
     std::function<void(bool)> onToggle;
 
-    float preferredWidth() const { return small ? 28.0f : 38.0f; }
-    float preferredHeight() const { return small ? 18.0f : 22.0f; }
+    float preferredWidth() const { return compact ? 28.0f : 38.0f; }
+    float preferredHeight() const { return compact ? 18.0f : 22.0f; }
     void setOn(bool value, bool animated, double nowSec);
     void draw(Canvas& c, const Theme& theme, double nowSec);
     bool hitTest(float x, float y) const;

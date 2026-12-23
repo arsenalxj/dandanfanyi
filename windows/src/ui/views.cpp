@@ -638,7 +638,7 @@ void SettingsView::layoutTriggers(Canvas& c, double nowSec) {
     addText(L"鼠标划词浮标", 16, 260, y, 18, 12.5f, 400, 0, false);
     addText(L"选中后光标旁显示图标", 16, 260, y + 19, 14, 11.0f, 400, 1, false);
     orbSwitch_.setOn(model.floatingOrbOn, false, nowSec);
-    orbSwitch_.small = true;
+    orbSwitch_.compact = true;
     orbSwitch_.rect = makeRect(404.0f - 28.0f, y + (33.0f - 18.0f) * 0.5f, 28, 18);
 
     // 排除应用区块（仅浮标开启时显示）

@@ -4,8 +4,10 @@
 #define NOMINMAX
 #endif
 #include <windowsx.h>
-#include <uiautomation.h>
+#include <ole2.h>
 #include <oleauto.h>
+#include <oleacc.h>
+#include <uiautomation.h>
 #include <shellapi.h>
 #include <thread>
 #include <atomic>
