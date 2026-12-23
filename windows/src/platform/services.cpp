@@ -433,7 +433,7 @@ void SettingsStore::load() {
     readHotkey("hkScreenshot", screenshot_);
 }
 
-void SettingsStore::save() const {
+bool SettingsStore::save() const {
     std::string jsonText = "{";
     jsonText += "\"pinOnDrag\":" + std::string(pinOnDrag_ ? "true" : "false") + ",";
     jsonText += "\"instantDict\":" + std::string(instantDict_ ? "true" : "false") + ",";
@@ -460,7 +460,7 @@ void SettingsStore::save() const {
     std::wstring tmpPath = path_ + L".tmp";
     HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return false;
     size_t written = 0;
     bool ok = true;
     while (written < jsonText.size()) {
@@ -472,39 +472,42 @@ void SettingsStore::save() const {
         }
         written += chunk;
     }
-    CloseHandle(h);
-    if (!ok) {
-        DeleteFileW(tmpPath.c_str());
-        return;
-    }
-    MoveFileExW(tmpPath.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!CloseHandle(h)) ok = false;
+    if (ok && MoveFileExW(tmpPath.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(tmpPath.c_str());
+    return false;
 }
 
-void SettingsStore::setExcludedApps(const std::vector<ExcludedApp>& apps) {
-    excluded_ = apps;
-    save();
+bool SettingsStore::update(bool& field, bool value) {
+    if (field == value) return true;
+    field = value;
+    if (save()) return true;
+    field = !value;
+    return false;
 }
 
-void SettingsStore::addExcluded(const ExcludedApp& app) {
+bool SettingsStore::addExcluded(const ExcludedApp& app) {
     std::string id = lowerAscii(app.id);
-    if (id.empty()) return;
-    for (const auto& existing : excluded_) {
-        if (lowerAscii(existing.id) == id) return;
-    }
+    if (id.empty()) return false;
+    for (const auto& existing : excluded_) if (existing.id == id) return true;
     excluded_.push_back({std::move(id), app.name});
-    save();
+    if (save()) return true;
+    excluded_.pop_back();
+    return false;
 }
 
-void SettingsStore::removeExcluded(const std::string& id) {
+bool SettingsStore::removeExcluded(const std::string& id) {
     std::string target = lowerAscii(id);
-    if (target == "dandan.exe") return;
-    std::vector<ExcludedApp> filtered;
-    filtered.reserve(excluded_.size());
-    for (const auto& app : excluded_) {
-        if (lowerAscii(app.id) != target) filtered.push_back(app);
+    if (target == "dandan.exe") return false;
+    for (auto it = excluded_.begin(); it != excluded_.end(); ++it) {
+        if (it->id != target) continue;
+        auto saved = std::move(*it);
+        auto next = excluded_.erase(it);
+        if (save()) return true;
+        excluded_.insert(next, std::move(saved));
+        return false;
     }
-    excluded_ = std::move(filtered);
-    save();
+    return true;
 }
 
 bool SettingsStore::isExcluded(const std::wstring& processPathOrName) const {
@@ -526,13 +529,16 @@ HotKeyShortcut SettingsStore::hotkey(HotKeyAction action) const {
     }
 }
 
-void SettingsStore::setHotkey(HotKeyAction action, const HotKeyShortcut& shortcut) {
-    switch (static_cast<int>(action)) {
-        case 0: toggle_ = shortcut; break;
-        case 1: selection_ = shortcut; break;
-        default: screenshot_ = shortcut; break;
-    }
-    save();
+bool SettingsStore::setHotkeys(const std::array<HotKeyShortcut, 3>& shortcuts) {
+    const auto old = std::array{toggle_, selection_, screenshot_};
+    toggle_ = shortcuts[0];
+    selection_ = shortcuts[1];
+    screenshot_ = shortcuts[2];
+    if (save()) return true;
+    toggle_ = old[0];
+    selection_ = old[1];
+    screenshot_ = old[2];
+    return false;
 }
 
 // ==================== LoginItem ====================

@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "../core/core.hpp"
 #include "../platform/services.hpp"
@@ -19,30 +20,43 @@ public:
     D2D1_RECT_F bounds = {0, 0, 420, 72};
     std::wstring placeholder; // 空结果占位（主栏 "↩ 翻译"，AI 栏 ""）
 
-    void display(std::optional<Output> result, bool current, float slideDX, bool windowVisible, double nowSec);
-    float desiredHeight(Canvas& c); // 内部测量 docHeight 并返回 header + 22 + min(docHeight, 240)
+    void display(const Output* result, bool current, float slideDX, double nowSec);
+    float desiredHeight(Canvas& c);
     void layout(const D2D1_RECT_F& b);
     void draw(Canvas& c, const Theme& theme, double nowSec);
 
     bool hitTest(float x, float y) const;
-    bool canCopy() const { return output_.has_value() && current_; }
-    std::wstring outputText() const { return output_ ? utf8ToWide(output_->text) : L""; }
+    bool copyHit(float x, float y) const;
+    bool hasSelection() const { return current_ && anchor_ != caret_; }
+    void clearSelection();
+    std::wstring selectedText() const;
+    const std::wstring& outputText() const { return text_; }
+    void onMouseDown(float x, float y);
     void onMouseMove(float x, float y);
-    bool onMouseUp(float x, float y); // 命中复制按钮时执行复制并返回 true
+    void onMouseLeave() { copyHovered_ = false; }
+    bool onMouseUp(float x, float y);
     void onWheel(int delta);
-    void markCopyResult(bool ok); // 快捷键复制时同样触发「已复制」1.5s 状态
-
-    std::function<bool()> onCopy; // 外部执行剪贴板写入并返回是否成功
+    void markCopyResult(bool ok);
 
 private:
-    std::vector<TextRun> buildRuns(const std::wstring& text, bool isStale, const Theme& theme) const;
-
-    std::optional<Output> output_;
+    UINT32 positionAt(float x, float y) const;
+    void updateSelection(float x, float y);
+    std::optional<OutputSource> source_;
+    std::wstring text_, title_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> textLayout_, titleLayout_;
+    std::vector<DWRITE_TEXT_RANGE> secondaryRanges_;
+    DWRITE_TEXT_RANGE titlePrefix_{};
+    float titleWidth_ = 0;
     bool current_ = false;
     uint64_t lastPublication_ = 0;
+    UINT32 anchor_ = 0, caret_ = 0;
+    bool selecting_ = false, copyPressed_ = false, copyHovered_ = false;
+    std::vector<DWRITE_HIT_TEST_METRICS> highlights_;
+    D2D1_RECT_F copyRect_{};
     double revealStartSec_ = -1;
     float revealDx_ = 0, revealDy_ = 4;
-    double copiedUntilSec_ = -1;
+    double feedbackUntilSec_ = -1;
+    bool copySucceeded_ = false;
     float scrollOffset_ = 0;
     float docHeight_ = 24;
     float headerHeight_ = 0;
@@ -53,6 +67,7 @@ struct MainViewModel {
     std::wstring sourcePlaceholder = L"输入原文";
     std::wstring sourceText; // 用于测量输入区高度
     bool isRecognizing = false;
+    bool compactExternal = false;
 
     std::optional<Output> primary, ai;
     bool primaryCurrent = false, aiCurrent = false;
@@ -66,6 +81,7 @@ struct MainViewModel {
 
     bool isWorking = false;
     bool pendingConfirmation = false;
+    bool confirmAi = false;
     std::wstring statusText;
     int statusColorKind = 0; // 0 secondaryText, 1 error, 2 warning
     std::wstring statusActionTitle;
@@ -86,6 +102,7 @@ struct MainViewCallbacks {
     std::function<void()> onTogglePin, onTriggerOcr, onOpenSettings, onOpenShortcutSettings, onQuit;
     std::function<void()> onFlipDirection, onMergeLines, onClearSource;
     std::function<void()> onPrimaryTranslate, onQwenTranslate, onStatusAction;
+    std::function<bool(const std::wstring&)> onCopy;
 };
 
 class MainView {
@@ -101,11 +118,24 @@ public:
     void setPanelMaxHeight(float maxPanelHeightDip) { maxPanelHeight_ = maxPanelHeightDip; }
     void markPrimaryCopied(bool ok) { primaryPane_.markCopyResult(ok); }
     void markAiCopied(bool ok) { qwenPane_.markCopyResult(ok); }
+    bool copySelection();
+    void clearSelection();
+    std::wstring tooltipAt(float x, float y) const;
+    bool handAt(float x, float y) const;
     float layout(Canvas& c, double nowSec); // 计算所有控件矩形与 preferredHeight（内部幂等）
     void draw(Canvas& c, const Theme& theme, double nowSec); // 只绘制（基于最近一次 layout）
     void onMouse(int mouseType, float x, float y, int wheelDelta, double nowSec);
 
 private:
+    enum class FooterLink { none, shortcut, quit };
+    FooterLink footerAt(float x, float y) const;
+    std::wstring_view actionHint(float x, float y) const;
+    void copyResult(ResultPaneView& pane, const std::wstring& text);
+    FooterLink pressedFooter_ = FooterLink::none, hoveredFooter_ = FooterLink::none;
+    D2D1_RECT_F shortcutRect_{}, quitRect_{};
+    bool compact_ = false, confirming_ = false;
+    std::wstring measuredSource_;
+    float measuredInput_ = 0;
     float maxPanelHeight_ = 720.0f;
     float preferredHeight_ = 268.0f;
     ChildLayout childLayout_;
@@ -122,7 +152,7 @@ private:
     ResultPaneView primaryPane_, qwenPane_;
     bool qwenVisible_ = false;
     D2D1_RECT_F primaryBounds_{}, qwenBounds_{};
-    float primarySepY_ = 0, footerSepY_ = 0, topSepY_ = 34, inputSepY_ = 0, actionSepY_ = 0;
+    float footerSepY_ = 0, topSepY_ = 34, inputSepY_ = 0, actionSepY_ = 0;
     D2D1_RECT_F errorRect_{};
     D2D1_RECT_F statusTextRect_{};
     float statusPulseCenterX_ = 0;
@@ -135,6 +165,7 @@ struct SettingsViewModel {
     HotKeyShortcut hotkeys[3];
     std::optional<HotKeyAction> recordingAction;
     std::wstring conflictLabelText;
+    std::wstring saveError;
 
     bool floatingOrbOn = false;
     std::vector<ExcludedApp> excludedApps;
@@ -144,10 +175,11 @@ struct SettingsViewModel {
     bool pinOnDrag = true;
     bool instantDict = true;
 
+    bool offline = false;
     bool credsReady = false;
     bool credsLoading = true;
     bool credsSaving = false;
-    std::wstring credsLoadMessage = L"正在读取钥匙串…";
+    std::wstring credsLoadMessage = L"正在读取 Windows 凭据管理器…";
     bool credsLoadIsError = false;
     Credentials savedCreds;
 
@@ -187,34 +219,34 @@ public:
     void onMouse(int mouseType, float x, float y, int wheelDelta, double nowSec);
 
 private:
-    struct ChipItem { D2D1_RECT_F rect; std::string id; bool removable; };
+    enum class Link { none, back, restore, removeMachine, removeAi, removeApp };
+    Link linkAt(float x, float y, const std::string*& appId) const;
+    Link pressedLink_ = Link::none;
+    std::string pressedApp_;
+    struct ChipItem { D2D1_RECT_F rect; std::string id; std::wstring label; bool removable; };
     struct TextItem { std::wstring text; D2D1_RECT_F rect; float size; int weight; int colorKind; bool wrap; };
     struct ServiceLayout {
         D2D1_RECT_F headingRect{}, statusRect{};
         D2D1_RECT_F keyOuterRect[2]{};
         int keyCount = 0;
         D2D1_RECT_F keyInnerRect[2]{};
-        D2D1_RECT_F saveBtnRect{}, removeBtnRect{};
-        D2D1_RECT_F confirmBoxRect{}, confirmBtnRect{}, cancelBtnRect{};
-        bool confirmVisible = false;
-        D2D1_RECT_F msgRect{};
-        bool msgVisible = false;
-        float totalHeight = 0;
+        D2D1_RECT_F removeBtnRect{};
+        bool removeEnabled = false;
     };
 
     float toScreenY(float yRaw, float topInset) const { return bodyTop_ + topInset + yRaw - scrollY_; }
     void layoutTriggers(Canvas& c, double nowSec);
     void layoutGeneral(Canvas& c, double nowSec);
-    void layoutServices(Canvas& c, double nowSec);
-    float measureServiceSection(Canvas& c, bool isMachine, float startScreenY, float startRawY, float topInset, double nowSec, ServiceLayout& out);
-    void drawServiceSection(Canvas& c, const Theme& theme, bool isMachine, const ServiceLayout& sl, double nowSec) const;
+    void layoutServices(Canvas& c);
+    float measureServiceSection(Canvas& c, bool isMachine, float startRawY, float topInset, ServiceLayout& out);
+    void drawServiceSection(Canvas& c, const Theme& theme, bool isMachine, const ServiceLayout& sl) const;
 
     bool insideBody(float x, float y) const { return x >= 16 && x <= 404 && y >= bodyTop_ && y <= bodyBottom_; }
-    bool hit(const D2D1_RECT_F& r, float x, float y) const { return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; }
 
     size_t selectedTab_ = 0;
     float windowHeight_ = 460.0f;
     float bodyTop_ = 84, bodyBottom_ = 450;
+    D2D1_RECT_F saveErrorRect_{};
     float contentHeight_ = 300, scrollY_ = 0;
     std::wstring brandPath_;
     bool brandLoaded_ = false;
@@ -226,19 +258,17 @@ private:
     bool hoveredBack_ = false;
 
     D2D1_RECT_F restoreRect_{}, conflictLabelRect_{};
-    bool restoreVisible_ = true, conflictVisible_ = false, hoveredRestore_ = false;
+    bool conflictVisible_ = false, hoveredRestore_ = false;
     ActionButton recorderBtns_[3];
     ToggleSwitch orbSwitch_;
     MicroPillButton addAppBtn_;
-    bool blacklistVisible_ = false;
     std::vector<ChipItem> chips_;
 
     ToggleSwitch launchSwitch_, pinDragSwitch_, instantSwitch_;
     D2D1_RECT_F loginErrorRect_{};
     bool loginErrorVisible_ = false;
 
-    D2D1_RECT_F loadMsgRect_{}, retryBtnRect_{};
-    bool loadMsgVisible_ = false, retryVisible_ = false;
+    D2D1_RECT_F loadMsgRect_{};
     ActionButton retryBtn_;
     ServiceLayout machineSec_, aiSec_;
     ActionButton saveBtnM_, confirmBtnM_, cancelBtnM_;
@@ -246,8 +276,6 @@ private:
     D2D1_RECT_F noteRect_{};
     std::vector<D2D1_RECT_F> separators_;
     std::vector<TextItem> texts_;
-    double confirmShownAtM_ = -1, confirmShownAtA_ = -1;
-    bool prevConfirmM_ = false, prevConfirmA_ = false;
 };
 
 } // namespace dandan

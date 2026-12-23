@@ -1,6 +1,7 @@
 #pragma once
 // Win32 平台基础服务接口（供 settings/services 实现与主程序调用）
 #include <windows.h>
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
@@ -50,29 +51,29 @@ class SettingsStore {
 public:
     SettingsStore();
     void load();
-    void save() const;
     std::wstring filePath() const { return path_; }
 
     bool pinOnDrag() const { return pinOnDrag_; }
-    void setPinOnDrag(bool v) { pinOnDrag_ = v; save(); }
+    bool setPinOnDrag(bool v) { return update(pinOnDrag_, v); }
     bool instantDict() const { return instantDict_; }
-    void setInstantDict(bool v) { instantDict_ = v; save(); }
+    bool setInstantDict(bool v) { return update(instantDict_, v); }
     bool floatingOrbEnabled() const { return floatingOrbEnabled_; }
-    void setFloatingOrbEnabled(bool v) { floatingOrbEnabled_ = v; save(); }
+    bool setFloatingOrbEnabled(bool v) { return update(floatingOrbEnabled_, v); }
     bool privacyNoticeShown() const { return privacyNoticeShown_; }
-    void setPrivacyNoticeShown(bool v) { privacyNoticeShown_ = v; save(); }
+    bool setPrivacyNoticeShown(bool v) { return update(privacyNoticeShown_, v); }
 
-    std::vector<ExcludedApp> excludedApps() const { return excluded_; }
-    void setExcludedApps(const std::vector<ExcludedApp>& apps);
-    void addExcluded(const ExcludedApp& app);
-    void removeExcluded(const std::string& id);
+    const std::vector<ExcludedApp>& excludedApps() const { return excluded_; }
+    bool addExcluded(const ExcludedApp& app);
+    bool removeExcluded(const std::string& id);
     // exeName 为进程文件名（可带路径，内部取文件名并转小写比较）；自身 Dandan.exe 永远视为排除
     bool isExcluded(const std::wstring& processPathOrName) const;
 
     HotKeyShortcut hotkey(HotKeyAction action) const;
-    void setHotkey(HotKeyAction action, const HotKeyShortcut& shortcut);
+    bool setHotkeys(const std::array<HotKeyShortcut, 3>& shortcuts);
 
 private:
+    bool save() const;
+    bool update(bool& field, bool value);
     std::wstring path_;
     bool pinOnDrag_ = true;
     bool instantDict_ = true;

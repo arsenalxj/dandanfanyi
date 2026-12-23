@@ -14,6 +14,15 @@ ctest --test-dir build -C Release --output-on-failure
 
 产物：`build/Release/Dandan.exe`（静态链接 MSVC 运行时 `/MT`）。
 
+离线回归包含核心和 Windows 原生组件测试。要在空闲的 Windows 11 交互桌面实测，请先正常退出蛋蛋翻译，确保已安装 Edge，并将下列便携资源放在被测程序旁：
+
+```powershell
+cmake --build build --config Release --target desktop_tests
+build/Release/desktop_tests.exe (Resolve-Path dist/Dandan/Dandan.exe).Path
+```
+
+只对支持 `--offline` 的本次构建运行桌面测试。测试临时使用鼠标和键盘，使用独立 Edge 配置与临时偏好，不读取凭据、不请求在线翻译；未启用中文输入法或只有一块屏幕时，对应场景会明确报告跳过。`Dandan.exe --offline` 也可用于仅查本地词典和识别截图。
+
 ## 便携打包目录结构
 
 把以下文件放在同一目录即可直接运行（无需安装）：

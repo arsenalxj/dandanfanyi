@@ -12,13 +12,15 @@
 
 namespace dandan {
 
+inline constexpr UINT kMsgShowExisting = WM_APP + 0x403;
+
 class AppController {
 public:
     AppController();
     ~AppController();
     AppController(const AppController&) = delete;
 
-    bool initialize(HINSTANCE inst);
+    bool initialize(HINSTANCE inst, bool offline = false);
     void runMessageLoop();
     void quitApp();
 
@@ -29,6 +31,9 @@ private:
     static constexpr UINT kMsgRunMainTask = WM_APP + 0x401; // 跨线程投递 std::function 到主线程执行
     static constexpr UINT_PTR kTimerInstantLookup = 0x9001; // 180ms 单次防抖查词
     static constexpr UINT_PTR kTimerFocusCheck = 0x9005;     // 窗口可见期间的失焦自动收起检查（仅可见时启用）
+    static constexpr UINT_PTR kTimerOcr = 0x9006;
+    static constexpr UINT_PTR kTimerTrayRetry = 0x9007;
+    static constexpr UINT kOcrTimeoutMs = 10000;
 
     HWND hwnd() const { return window_.hwnd(); }
     void wireCallbacks();
@@ -36,18 +41,25 @@ private:
     // 浮窗显示/隐藏与定位
     void toggleTrayPanel();
     void toggleHotkeyPanel();
-    void presentPanel(PlacementKind kind, bool activateAndFocus, bool keepPositionIfPinned = true);
+    void presentPanel(PlacementKind kind, bool activateAndFocus, const RECT* restore = nullptr);
     void closePanel();
+    void finishSelection(uint64_t generation, CaptureOutcome outcome);
+    void requestSelection(bool fromOrb);
+    void invalidateSelection();
+    void abandonCapture();
     void togglePin(bool fromShortcut);
     void applyPinStyle();
+    void setPassiveSource(HWND source);
+    void releasePassiveEscape();
+    static void CALLBACK foregroundChanged(HWINEVENTHOOK hook, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     void updatePanelHeightAnimated(float preferredDip, bool animate);
     float currentMaxPanelHeightDip() const;
-    bool monitorWorkRectNearCursor(RECT& outWork, UINT& outDpi) const;
     void startFocusTimerIfNeeded();
     void stopFocusTimerIfNeeded();
 
     // 设置页
     void showSettings(size_t tab);
+    void leaveSettings();
     void backToTranslate();
     void selectSettingsTab(size_t tab);
     void syncSettingsModelFromState();
@@ -70,21 +82,18 @@ private:
     void translateService(int service, bool lookupFirst);
     void cancelPendingWork();
     void cancelTranslation();
-    void handleExternalFailure(const std::wstring& statusText, bool isRecoveryMachine);
 
-    void acceptExternalText(const std::string& textUtf8, bool fromCapture);
+    void acceptExternalText(const std::string& textUtf8);
     void flipDirection();
     void mergeSourceLines();
     void clearSource();
     void moveHistory(bool forward);
     void handleStatusAction();
-    bool writeClipboardText(const std::string& utf8);
+    bool writeClipboardText(const std::wstring& text);
 
     // 划词、浮标与截图 OCR
-    void triggerSelectionTranslation(bool showNoSelectionHintWhenHidden);
     void triggerScreenshotOcr();
-    void restoreAfterCaptureCancel(bool restoreOldWindow);
-    void applyOcrOutcome(const std::string& textUtf8, bool cancelled, const std::string& errorCode);
+    void applyOcrOutcome(ScreenshotOcrController::Status status, const std::string& textUtf8 = {});
 
     // 快捷键与录制
     bool handleKeyDown(uint32_t vk, bool ctrl, bool alt, bool shift);
@@ -94,6 +103,8 @@ private:
     void applyRecordedShortcut(const HotKeyShortcut& sc, HotKeyAction target);
     void handleGlobalHotKey(WPARAM hotKeyId);
     void refreshHotkeyStatusLabels();
+    void finishHotkeyChange(bool registered, const wchar_t* conflict);
+    void reportSave(bool ok);
 
     // 凭据服务页
     void loadCredentialsNow();
@@ -110,9 +121,10 @@ private:
     void removeTrayIcon();
     void updateTrayTooltip();
     void onTrayCallback(LPARAM lParam);
-    void postToMain(std::function<void()> fn);
+    static void postToMain(HWND h, std::function<void()> fn);
 
     HINSTANCE inst_ = nullptr;
+    bool offline_ = false;
     std::wstring exeDir_, dbPath_, brandPath_;
 
     MainWindow window_;
@@ -139,6 +151,11 @@ private:
     bool hotkeyConflict_[3] = {false, false, false};
     bool isPinned_ = false;
     bool suppressAutoClose_ = false;
+    HWND passiveSource_ = nullptr; // 非激活展示期间保留前台的来源窗口
+    bool passiveEscapeRegistered_ = false;
+    HWINEVENTHOOK foregroundHook_ = nullptr;
+    static inline thread_local AppController* passiveOwner_ = nullptr;
+    bool prevLeftDown_ = false;
 
     // 会话与请求状态
     Session session_;
@@ -147,7 +164,10 @@ private:
     int activeService_ = 0; // 0 无，1 阿里云，2 Qwen
     uint64_t activeRequestToken_ = 0;
     std::shared_ptr<WinHttpRequest> activeRequest_;
-    uint64_t instantToken_ = 0;
+    uint64_t selectionGeneration_ = 0;
+    bool readingSelection_ = false;
+    bool compactExternal_ = false;
+    bool confirmAi_ = false;
 
     RecoveryKind recovery_ = RecoveryKind::None;
     uint64_t recoveryVersion_ = 0;
@@ -158,13 +178,13 @@ private:
     size_t lastObservedSelLen_ = 0;
     size_t lastObservedSourceUtf16Len_ = 0;
 
-    // 截图任务现场保存
-    bool isRecognizing_ = false;
-    std::wstring captureStatus_;
+    // 框选和识别只临时遮住原会话，成功后才替换草稿。
     bool captureInProgress_ = false;
-    uint64_t captureToken_ = 0;
+    ULONGLONG ocrDeadline_ = 0;
     bool hadWindowBeforeCapture_ = false;
-    Session sessionBeforeCapture_;
+    bool settingsBeforeCapture_ = false;
+    size_t tabBeforeCapture_ = 0;
+    RECT rectBeforeCapture_{};
 
     // 设置页快捷键冲突临时文本
     std::wstring recordConflictMessage_;
@@ -180,6 +200,7 @@ private:
     std::vector<ExcludedApp> menuCandidates_;
     NOTIFYICONDATAW trayData_{};
     bool trayAdded_ = false;
+    UINT taskbarCreated_ = 0;
     bool darkMode_ = false;
 };
 

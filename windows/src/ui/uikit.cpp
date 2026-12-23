@@ -13,8 +13,8 @@
 #include <d2d1helper.h>
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <map>
+#include <tuple>
 
 using Microsoft::WRL::ComPtr;
 
@@ -104,10 +104,8 @@ ComPtr<IDWriteTextFormat> getTextFormat(IDWriteFactory* factory, float fontSize,
                                         DWRITE_TEXT_ALIGNMENT align,
                                         DWRITE_PARAGRAPH_ALIGNMENT valign, bool wrap) {
     if (!factory) return nullptr;
-    char key[128];
-    std::snprintf(key, sizeof(key), "%.2f|%d|%d|%d|%d", fontSize, weight,
-                  static_cast<int>(align), static_cast<int>(valign), wrap ? 1 : 0);
-    static thread_local std::map<std::string, ComPtr<IDWriteTextFormat>> cache;
+    auto key = std::make_tuple(fontSize, weight, align, valign, wrap);
+    static thread_local std::map<decltype(key), ComPtr<IDWriteTextFormat>> cache;
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
 
@@ -159,98 +157,6 @@ Color systemAccentColor() {
     // Windows 11 默认强调色 #0067C0
     return Color::hex(0x0067C0);
 }
-
-// 富文本自定义渲染器：实现 IDWriteTextRenderer（含 IDWritePixelSnapping 与 IUnknown）全部纯虚方法
-class RichTextRenderer final : public IDWriteTextRenderer {
-public:
-    RichTextRenderer(ID2D1RenderTarget* rt, float originX, float originY, ID2D1Brush* fallbackBrush)
-        : rt_(rt), originX_(originX), originY_(originY), fallbackBrush_(fallbackBrush) {}
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
-        if (!ppvObject) return E_POINTER;
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWritePixelSnapping) ||
-            riid == __uuidof(IDWriteTextRenderer)) {
-            *ppvObject = static_cast<IDWriteTextRenderer*>(this);
-            return S_OK;
-        }
-        *ppvObject = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
-    ULONG STDMETHODCALLTYPE Release() override { return ref_ > 1 ? --ref_ : 1; }
-
-    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void* /*clientDrawingContext*/,
-                                                      BOOL* isDisabled) override {
-        if (!isDisabled) return E_POINTER;
-        *isDisabled = TRUE;
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE GetCurrentTransform(void* /*clientDrawingContext*/,
-                                                  DWRITE_MATRIX* transform) override {
-        if (!transform) return E_POINTER;
-        transform->m11 = 1.0f;
-        transform->m12 = 0.0f;
-        transform->m21 = 0.0f;
-        transform->m22 = 1.0f;
-        transform->dx = 0.0f;
-        transform->dy = 0.0f;
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void* /*clientDrawingContext*/, FLOAT* pixelsPerDip) override {
-        if (!pixelsPerDip) return E_POINTER;
-        *pixelsPerDip = 1.0f;
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE DrawGlyphRun(
-        void* /*clientDrawingContext*/, FLOAT baselineOriginX, FLOAT baselineOriginY,
-        DWRITE_MEASURING_MODE measuringMode, const DWRITE_GLYPH_RUN* glyphRun,
-        const DWRITE_GLYPH_RUN_DESCRIPTION* glyphRunDescription,
-        IUnknown* clientDrawingEffect) override {
-        if (!rt_ || !glyphRun) return S_OK;
-        ID2D1Brush* brush = clientDrawingEffect
-            ? static_cast<ID2D1Brush*>(clientDrawingEffect)
-            : fallbackBrush_;
-        if (!brush) return S_OK;
-        (void)glyphRunDescription;
-        rt_->DrawGlyphRun(
-            D2D1::Point2F(originX_ + baselineOriginX, originY_ + baselineOriginY),
-            glyphRun,
-            brush,
-            measuringMode);
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE DrawUnderline(
-        void* /*clientDrawingContext*/, FLOAT /*baselineOriginX*/, FLOAT /*baselineOriginY*/,
-        const DWRITE_UNDERLINE* /*underline*/, IUnknown* /*clientDrawingEffect*/) override {
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE DrawStrikethrough(
-        void* /*clientDrawingContext*/, FLOAT /*baselineOriginX*/, FLOAT /*baselineOriginY*/,
-        const DWRITE_STRIKETHROUGH* /*strikethrough*/,
-        IUnknown* /*clientDrawingEffect*/) override {
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE DrawInlineObject(
-        void* /*clientDrawingContext*/, FLOAT /*originX*/, FLOAT /*originY*/,
-        IDWriteInlineObject* /*inlineObject*/, BOOL /*isSideways*/, BOOL /*isRightToLeft*/,
-        IUnknown* /*clientDrawingEffect*/) override {
-        return S_OK;
-    }
-
-private:
-    ID2D1RenderTarget* rt_;
-    float originX_;
-    float originY_;
-    ID2D1Brush* fallbackBrush_;
-    ULONG ref_ = 1;
-};
 
 } // namespace
 
@@ -516,7 +422,8 @@ void Canvas::setTarget(ID2D1RenderTarget* rt, float dpi) {
     dpi_ = dpi > 0.0f ? dpi : 96.0f;
     transformStack_.clear();
     solidBrush_.Reset();
-    iconBrush_.Reset();
+    rangeBrush_.Reset();
+    roundStroke_.Reset();
     if (rt_) {
         // 固定 D2D 内部 DPI 为 96，外部通过矩阵统一乘 dpiScale 映射 DIP -> 物理像素
         rt_->SetDpi(96.0f, 96.0f);
@@ -607,7 +514,8 @@ void Canvas::drawLine(float x0, float y0, float x1, float y1, Color c, float wid
     if (!rt_) return;
     applyBrushColor(c);
     if (!solidBrush_) return;
-    ComPtr<ID2D1StrokeStyle> style = createRoundStrokeStyle(rt_);
+    if (!roundStroke_) roundStroke_ = createRoundStrokeStyle(rt_);
+    const auto& style = roundStroke_;
     rt_->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1),
                   solidBrush_.Get(), width, style.Get());
 }
@@ -617,7 +525,8 @@ void Canvas::drawIcon(const std::string& symbolName, float cx, float cy, float s
     applyBrushColor(c);
     if (!solidBrush_) return;
     ID2D1Brush* brush = solidBrush_.Get();
-    ComPtr<ID2D1StrokeStyle> style = createRoundStrokeStyle(rt_);
+    if (!roundStroke_) roundStroke_ = createRoundStrokeStyle(rt_);
+    const auto& style = roundStroke_;
     const float s = sizeDip / 14.0f;
     const float strokeW = 1.4f * s;
     auto pt = [&](float dx, float dy) { return D2D1::Point2F(cx + dx * s, cy + dy * s); };
@@ -724,73 +633,31 @@ float Canvas::measureTextHeight(const std::wstring& text, float fontSize, int we
     return fontSize;
 }
 
-namespace {
-
-ComPtr<IDWriteTextLayout> buildRichLayout(IDWriteFactory* factory, const std::wstring& text,
-                                          const std::vector<TextRun>& runs,
-                                          float widthDip, float heightDip,
-                                          float defaultSize, float lineSpacingExtra,
-                                          std::vector<ComPtr<ID2D1SolidColorBrush>>* brushesOut,
-                                          ID2D1RenderTarget* rtForBrushes,
-                                          Color defaultColor) {
+ComPtr<IDWriteTextLayout> Canvas::createTextLayout(const std::wstring& text, float fontSize, float widthDip) {
     ComPtr<IDWriteTextLayout> layout;
-    if (!factory || text.empty()) return layout;
-    ComPtr<IDWriteTextFormat> format = getTextFormat(
-        factory, defaultSize, 400, DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-    if (!format) return layout;
-
-    if (FAILED(factory->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()),
-                                         format.Get(), std::max(1.0f, widthDip),
-                                         std::max(1.0f, heightDip), &layout)) || !layout) {
-        return ComPtr<IDWriteTextLayout>();
+    if (!factory_ || text.empty()) return layout;
+    auto format = getTextFormat(factory_.Get(), fontSize, 400, DWRITE_TEXT_ALIGNMENT_LEADING,
+                                DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+    if (format) {
+        factory_->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), format.Get(),
+                                   widthDip, 100000.0f, &layout);
     }
-
-    float maxFontSize = defaultSize;
-    if (brushesOut && rtForBrushes) {
-        brushesOut->clear();
-        brushesOut->resize(runs.size());
-    }
-    const size_t textLen = text.size();
-    for (size_t i = 0; i < runs.size(); ++i) {
-        const TextRun& r = runs[i];
-        if (r.start >= textLen || r.length == 0) continue;
-        const size_t len = std::min(r.length, textLen - r.start);
-        const DWRITE_TEXT_RANGE range{ static_cast<UINT32>(r.start), static_cast<UINT32>(len) };
-        const float fs = r.fontSize > 0.0f ? r.fontSize : defaultSize;
-        layout->SetFontSize(fs, range);
-        layout->SetFontWeight(static_cast<DWRITE_FONT_WEIGHT>(r.weight), range);
-        maxFontSize = std::max(maxFontSize, fs);
-
-        if (brushesOut && rtForBrushes) {
-            ComPtr<ID2D1SolidColorBrush> brush;
-            rtForBrushes->CreateSolidColorBrush(r.color.d2d(), &brush);
-            if (brush) {
-                (*brushesOut)[i] = brush;
-                layout->SetDrawingEffect(static_cast<IUnknown*>(brush.Get()), range);
-            }
-        }
-    }
-    // 若 ranges 有空隙，保证默认颜色可被绘制（默认 brush 在 DrawRichText 里兜底）
-    (void)defaultColor;
-    applyLayoutLineSpacing(layout.Get(), lineHeightFor(maxFontSize, lineSpacingExtra));
     return layout;
 }
 
-} // namespace
-
-float Canvas::measureRichHeight(const std::wstring& text, const std::vector<TextRun>& runs,
-                                float defaultSize, float maxWidthDip, float lineSpacingExtra) {
-    if (text.empty()) return lineHeightFor(defaultSize, lineSpacingExtra);
-    ComPtr<IDWriteTextLayout> layout = buildRichLayout(
-        factory_.Get(), text, runs, maxWidthDip, 100000.0f, defaultSize, lineSpacingExtra,
-        nullptr, nullptr, Color{});
-    if (!layout) return lineHeightFor(defaultSize, lineSpacingExtra);
-    DWRITE_TEXT_METRICS metrics{};
-    if (SUCCEEDED(layout->GetMetrics(&metrics))) {
-        return metrics.height;
+void Canvas::drawRichLayout(IDWriteTextLayout* layout, D2D1_POINT_2F origin, Color color,
+                            std::span<const DWRITE_TEXT_RANGE> ranges, Color rangeColor) {
+    if (!rt_ || !layout) return;
+    applyBrushColor(color);
+    if (!solidBrush_) return;
+    if (!ranges.empty()) {
+        if (!rangeBrush_) rt_->CreateSolidColorBrush(rangeColor.d2d(), &rangeBrush_);
+        else rangeBrush_->SetColor(rangeColor.d2d());
+        for (const auto& range : ranges) layout->SetDrawingEffect(rangeBrush_.Get(), range);
     }
-    return lineHeightFor(defaultSize, lineSpacingExtra);
+    rt_->DrawTextLayout(origin, layout, solidBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+    // 同一排版可跨设备重建继续使用；绘制完成后释放它对当前画刷的引用。
+    for (const auto& range : ranges) layout->SetDrawingEffect(nullptr, range);
 }
 
 void Canvas::drawText(const std::wstring& text, const D2D1_RECT_F& boxDip, float fontSize,
@@ -821,30 +688,6 @@ void Canvas::drawText(const std::wstring& text, const D2D1_RECT_F& boxDip, float
                         solidBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
 }
 
-void Canvas::drawRichText(const std::wstring& text, const std::vector<TextRun>& runs,
-                          const D2D1_RECT_F& boxDip, float defaultSize, Color defaultColor,
-                          float lineSpacingExtra) {
-    if (!rt_ || !factory_ || text.empty()) return;
-    const float w = boxDip.right - boxDip.left;
-    const float h = boxDip.bottom - boxDip.top;
-    if (w <= 0.5f || h <= 0.5f) return;
-
-    std::vector<ComPtr<ID2D1SolidColorBrush>> runBrushes;
-    ComPtr<IDWriteTextLayout> layout = buildRichLayout(
-        factory_.Get(), text, runs, w, h, defaultSize, lineSpacingExtra,
-        &runBrushes, rt_, defaultColor);
-    if (!layout) return;
-
-    ComPtr<ID2D1SolidColorBrush> fallbackBrush;
-    if (FAILED(rt_->CreateSolidColorBrush(defaultColor.d2d(), &fallbackBrush)) || !fallbackBrush) {
-        return;
-    }
-
-    RichTextRenderer renderer{rt_, boxDip.left, boxDip.top, fallbackBrush.Get()};
-    layout->Draw(nullptr, &renderer, 0.0f, 0.0f);
-    // runBrushes 与 fallbackBrush 在 Draw 完成后析构，生命周期覆盖整个绘制过程
-}
-
 // ==================== 基础控件 ====================
 namespace {
 
@@ -861,36 +704,6 @@ void startPress(motion::SpringTrack& track, float targetScale) {
 void startRelease(motion::SpringTrack& track) {
     const double now = motion::nowSeconds();
     track.start(track.valueAt(now), track.velocityAt(now), 1.0, now, motion::SpringSpec::tactile());
-}
-
-// 带键位后缀（Ctrl / ↩）分层的按钮文字绘制
-void drawActionTitle(Canvas& c, const std::wstring& title, const D2D1_RECT_F& rect,
-                     bool primary, Color textColor) {
-    const int mainWeight = primary ? 600 : 500;
-    size_t pos = title.find(L"Ctrl");
-    if (pos == std::wstring::npos) pos = title.find(L"↩");
-
-    if (pos != std::wstring::npos && pos > 0) {
-        const std::wstring mainPart = title.substr(0, pos);
-        const std::wstring subPart = title.substr(pos);
-        const float w1 = c.measureTextWidth(mainPart, 12.0f, mainWeight);
-        const float w2 = c.measureTextWidth(subPart, 10.5f, 400);
-        const float totalW = w1 + w2;
-        const float x0 = rect.left + ((rect.right - rect.left) - totalW) * 0.5f;
-
-        const D2D1_RECT_F box1{ x0, rect.top, rect.right + 40.0f, rect.bottom };
-        c.drawText(mainPart, box1, 12.0f, textColor, mainWeight, false,
-                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        Color subColor = textColor;
-        subColor.a *= 0.68f;
-        const D2D1_RECT_F box2{ x0 + w1, rect.top + 0.6f, rect.right + 40.0f, rect.bottom + 0.6f };
-        c.drawText(subPart, box2, 10.5f, subColor, 400, false,
-                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    } else {
-        c.drawText(title, rect, 12.0f, textColor, mainWeight, false,
-                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    }
 }
 
 } // namespace
@@ -921,11 +734,11 @@ void IconButton::draw(Canvas& c, const Theme& theme, double nowSec) {
 }
 
 bool IconButton::hitTest(float x, float y) const {
-    return visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    return enabled && visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 }
 
 void IconButton::onMouseMove(float x, float y) {
-    hovered_ = hitTest(x, y) && enabled;
+    hovered_ = hitTest(x, y);
 }
 
 void IconButton::onMouseLeave() {
@@ -933,7 +746,7 @@ void IconButton::onMouseLeave() {
 }
 
 bool IconButton::onMouseDown(float x, float y) {
-    if (!enabled || !hitTest(x, y)) return false;
+    if (!hitTest(x, y)) return false;
     pressed_ = true;
     startPress(scaleTrack_, 0.86f);
     return true;
@@ -943,7 +756,7 @@ bool IconButton::onMouseUp(float x, float y) {
     if (!pressed_) return false;
     pressed_ = false;
     startRelease(scaleTrack_);
-    if (enabled && hitTest(x, y) && onClick) {
+    if (hitTest(x, y) && onClick) {
         onClick();
     }
     return true;
@@ -951,18 +764,29 @@ bool IconButton::onMouseUp(float x, float y) {
 
 // ---------- ActionButton ----------
 
-float ActionButton::preferredWidth(Canvas& c) const {
-    size_t pos = title.find(L"Ctrl");
-    if (pos == std::wstring::npos) pos = title.find(L"↩");
-    float textW = 0.0f;
-    const int mainWeight = primary ? 600 : 500;
-    if (pos != std::wstring::npos && pos > 0) {
-        textW = c.measureTextWidth(title.substr(0, pos), 12.0f, mainWeight)
-              + c.measureTextWidth(title.substr(pos), 10.5f, 400);
-    } else {
-        textW = c.measureTextWidth(title, 12.0f, mainWeight);
+void ActionButton::prepareTitle(Canvas& c) {
+    if (measuredTitle_ == title && measuredPrimary_ == primary && titleLayout_) return;
+    measuredTitle_ = title;
+    measuredPrimary_ = primary;
+    titleMetrics_ = {};
+    shortcutRange_ = {};
+    titleLayout_ = c.createTextLayout(title, 12.0f, 1000.0f);
+    if (!titleLayout_) return;
+    size_t split = title.find(L"Ctrl");
+    if (split == std::wstring::npos) split = title.find(L"↩");
+    if (split == 0 || split == std::wstring::npos) split = title.size();
+    const DWRITE_TEXT_RANGE main{0, static_cast<UINT32>(split)};
+    titleLayout_->SetFontWeight(primary ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_MEDIUM, main);
+    if (split < title.size()) {
+        shortcutRange_ = {main.length, static_cast<UINT32>(title.size() - split)};
+        titleLayout_->SetFontSize(10.5f, shortcutRange_);
     }
-    return std::ceil(textW) + 22.0f;
+    titleLayout_->GetMetrics(&titleMetrics_);
+}
+
+float ActionButton::preferredWidth(Canvas& c) {
+    prepareTitle(c);
+    return std::ceil(titleMetrics_.width) + 22.0f;
 }
 
 void ActionButton::draw(Canvas& c, const Theme& theme, double nowSec) {
@@ -1000,16 +824,19 @@ void ActionButton::draw(Canvas& c, const Theme& theme, double nowSec) {
         textColor.a *= pulse;
     }
 
-    drawActionTitle(c, title, rect, primary, textColor);
+    prepareTitle(c);
+    const D2D1_POINT_2F origin{cx - titleMetrics_.width * 0.5f, cy - titleMetrics_.height * 0.5f};
+    c.drawRichLayout(titleLayout_.Get(), origin, textColor, {&shortcutRange_, shortcutRange_.length ? 1u : 0u},
+                     textColor.withAlpha(textColor.a * 0.68f));
     c.popTransform();
 }
 
 bool ActionButton::hitTest(float x, float y) const {
-    return visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    return enabled && visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 }
 
 void ActionButton::onMouseMove(float x, float y) {
-    hovered_ = hitTest(x, y) && enabled;
+    hovered_ = hitTest(x, y);
 }
 
 void ActionButton::onMouseLeave() {
@@ -1017,7 +844,7 @@ void ActionButton::onMouseLeave() {
 }
 
 bool ActionButton::onMouseDown(float x, float y) {
-    if (!enabled || !hitTest(x, y)) return false;
+    if (!hitTest(x, y)) return false;
     pressed_ = true;
     startPress(scaleTrack_, 0.965f);
     return true;
@@ -1027,7 +854,7 @@ bool ActionButton::onMouseUp(float x, float y) {
     if (!pressed_) return false;
     pressed_ = false;
     startRelease(scaleTrack_);
-    if (enabled && hitTest(x, y) && onClick) {
+    if (hitTest(x, y) && onClick) {
         onClick();
     }
     return true;
@@ -1072,11 +899,11 @@ void PillButton::draw(Canvas& c, const Theme& theme, double nowSec) {
 }
 
 bool PillButton::hitTest(float x, float y) const {
-    return visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    return enabled && visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 }
 
 void PillButton::onMouseMove(float x, float y) {
-    hovered_ = hitTest(x, y) && enabled;
+    hovered_ = hitTest(x, y);
 }
 
 void PillButton::onMouseLeave() {
@@ -1084,7 +911,7 @@ void PillButton::onMouseLeave() {
 }
 
 bool PillButton::onMouseDown(float x, float y) {
-    if (!enabled || !hitTest(x, y)) return false;
+    if (!hitTest(x, y)) return false;
     pressed_ = true;
     startPress(scaleTrack_, 0.95f);
     return true;
@@ -1094,7 +921,7 @@ bool PillButton::onMouseUp(float x, float y) {
     if (!pressed_) return false;
     pressed_ = false;
     startRelease(scaleTrack_);
-    if (enabled && hitTest(x, y) && onClick) {
+    if (hitTest(x, y) && onClick) {
         onClick();
     }
     return true;
@@ -1127,11 +954,11 @@ void MicroPillButton::draw(Canvas& c, const Theme& theme, double nowSec) {
 }
 
 bool MicroPillButton::hitTest(float x, float y) const {
-    return visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    return enabled && visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 }
 
 void MicroPillButton::onMouseMove(float x, float y) {
-    hovered_ = hitTest(x, y) && enabled;
+    hovered_ = hitTest(x, y);
 }
 
 void MicroPillButton::onMouseLeave() {
@@ -1139,7 +966,7 @@ void MicroPillButton::onMouseLeave() {
 }
 
 bool MicroPillButton::onMouseDown(float x, float y) {
-    if (!enabled || !hitTest(x, y)) return false;
+    if (!hitTest(x, y)) return false;
     pressed_ = true;
     startPress(scaleTrack_, 0.95f);
     return true;
@@ -1149,7 +976,7 @@ bool MicroPillButton::onMouseUp(float x, float y) {
     if (!pressed_) return false;
     pressed_ = false;
     startRelease(scaleTrack_);
-    if (enabled && hitTest(x, y) && onClick) {
+    if (hitTest(x, y) && onClick) {
         onClick();
     }
     return true;
@@ -1160,6 +987,7 @@ bool MicroPillButton::onMouseUp(float x, float y) {
 void MonochromeTabBar::select(size_t index, bool animated, double nowSec) {
     if (labels.empty()) return;
     if (index >= labels.size()) index = labels.size() - 1;
+    pressedIndex_ = -1;
     selectedIndex = index;
 
     const D2D1_RECT_F target = tabThumbTarget(rect, selectedIndex, labels.size());
@@ -1225,14 +1053,18 @@ void MonochromeTabBar::onMouseLeave() {
 }
 
 bool MonochromeTabBar::onMouseDown(float x, float y) {
-    if (!hitTest(x, y)) return false;
     onMouseMove(x, y);
-    return true;
+    pressedIndex_ = hoveredIndex_;
+    return pressedIndex_ >= 0;
 }
 
 bool MonochromeTabBar::onMouseUp(float x, float y) {
-    if (!hitTest(x, y) || labels.empty()) return false;
-    const size_t idx = tabIndexAtPoint(rect, labels.size(), x);
+    onMouseMove(x, y);
+    const int pressed = pressedIndex_;
+    pressedIndex_ = -1;
+    if (pressed < 0 || pressed != hoveredIndex_) return false;
+    const auto idx = static_cast<size_t>(pressed);
+    if (idx == selectedIndex) return true;
     select(idx, true, motion::nowSeconds());
     if (onSelect) onSelect(idx);
     return true;
@@ -1241,20 +1073,16 @@ bool MonochromeTabBar::onMouseUp(float x, float y) {
 // ---------- ToggleSwitch ----------
 
 void ToggleSwitch::setOn(bool value, bool animated, double nowSec) {
+    if (initialized_ && on == value) return;
     on = value;
-    const float h = rect.bottom - rect.top;
-    const float kr = h * 0.5f - 2.0f;
-    const float leftX = rect.left + 2.0f + kr;
-    const float rightX = rect.right - 2.0f - kr;
-    const float targetX = on ? rightX : leftX;
-
-    if (!initialized_ || !animated || motion::reduceMotion()) {
-        knobTrack_.start(targetX, 0.0, targetX, nowSec);
+    // 使用相对进度，位置始终由当前 rect 决定；布局同步同一状态时不重启动画。
+    const double target = on ? 1.0 : 0.0;
+    if (initialized_ && animated) {
+        knobTrack_.start(knobTrack_.valueAt(nowSec), knobTrack_.velocityAt(nowSec), target, nowSec);
+    } else {
+        knobTrack_.start(target, 0.0, target, nowSec);
         initialized_ = true;
-        return;
     }
-    knobTrack_.start(knobTrack_.valueAt(nowSec), knobTrack_.velocityAt(nowSec),
-                     targetX, nowSec, motion::SpringSpec::snappy());
 }
 
 void ToggleSwitch::draw(Canvas& c, const Theme& theme, double nowSec) {
@@ -1278,18 +1106,18 @@ void ToggleSwitch::draw(Canvas& c, const Theme& theme, double nowSec) {
         c.strokeRoundRect(r, radius, border, 1.0f);
     }
 
-    const float kx = static_cast<float>(knobTrack_.valueAt(nowSec));
+    const float kx = rect.left + radius + (rect.right - rect.left - 2 * radius) * static_cast<float>(knobTrack_.valueAt(nowSec));
     const float ky = rectCenterY(rect);
     const float kr = (rect.bottom - rect.top) * 0.5f - 2.0f;
     c.fillEllipse(kx, ky, kr, kr, knobColor);
 }
 
 bool ToggleSwitch::hitTest(float x, float y) const {
-    return visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    return enabled && visible && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 }
 
 void ToggleSwitch::onMouseMove(float x, float y) {
-    hovered_ = hitTest(x, y) && enabled;
+    hovered_ = hitTest(x, y);
 }
 
 void ToggleSwitch::onMouseLeave() {
@@ -1297,11 +1125,14 @@ void ToggleSwitch::onMouseLeave() {
 }
 
 bool ToggleSwitch::onMouseDown(float x, float y) {
-    return enabled && hitTest(x, y);
+    pressed_ = hitTest(x, y);
+    return pressed_;
 }
 
 bool ToggleSwitch::onMouseUp(float x, float y) {
-    if (!enabled || !hitTest(x, y)) return false;
+    const bool activate = pressed_ && hitTest(x, y);
+    pressed_ = false;
+    if (!activate) return false;
     setOn(!on, true, motion::nowSeconds());
     if (onToggle) onToggle(on);
     return true;

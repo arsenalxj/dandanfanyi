@@ -34,10 +34,10 @@ jobs:
         shell: pwsh
         run: cmake -S windows -B build -A x64
 
-      - name: Run offline core tests
+      - name: Run offline core and Windows component tests
         shell: pwsh
         run: |
-          cmake --build build --config Release --target dandan_core_tests --parallel
+          cmake --build build --config Release --target dandan_core_tests native_tests --parallel
           ctest --test-dir build -C Release --output-on-failure
 
       - name: Build Dandan.exe (Release)

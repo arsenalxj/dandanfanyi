@@ -1,6 +1,8 @@
 #pragma once
 // Windows 采集层：全局热键（RegisterHotKey）、纯 UIA 划词、鼠标划词浮标、全屏框选与 WinRT 本地 OCR
 #include <windows.h>
+#include <array>
+#include <optional>
 #include <functional>
 #include <memory>
 #include "../core/core.hpp"
@@ -11,6 +13,7 @@ namespace dandan {
 // 主窗口与采集模块之间约定的内部自定义消息与定时器 ID
 constexpr UINT kDandanMsgOrbPrecheck = WM_APP + 0x231;
 constexpr UINT kDandanMsgOrbClicked = WM_APP + 0x232;
+constexpr UINT kDandanMsgOutsideClick = WM_APP + 0x233;
 constexpr UINT_PTR kDandanTimerOrbLifecycle = 0x9111;
 constexpr UINT_PTR kDandanTimerOrbEntrance = 0x9112;
 
@@ -23,24 +26,27 @@ public:
     bool initialize(const HotKeyShortcut& toggle, const HotKeyShortcut& selection, const HotKeyShortcut& screenshot);
     bool apply(HotKeyAction action, const HotKeyShortcut& desired); // 返回 false 表示冲突或系统占用，旧键不变
     bool restoreDefaults();
+    bool replaceAll(const std::array<HotKeyShortcut, 3>& desired,
+                    const std::array<bool, 3>& active = {true, true, true});
 
     HotKeyShortcut current(HotKeyAction action) const { return current_[static_cast<int>(action)]; }
-    bool isRegistered(HotKeyAction action) const { return registered_[static_cast<int>(action)]; }
+    bool isRegistered(HotKeyAction action) const { return ids_[static_cast<int>(action)] != 0; }
+    std::optional<HotKeyAction> actionForId(WPARAM id) const;
 
 private:
+    using Bindings = std::array<HotKeyShortcut, 3>;
     bool registerId(int id, const HotKeyShortcut& sc);
     void unregisterId(int id);
     static unsigned int toWinModifiers(uint32_t mods);
 
     HWND hwnd_ = nullptr;
-    HotKeyShortcut current_[3];
-    bool registered_[3] = {false, false, false};
-    static inline const int kIds[3] = {0x4451, 0x4452, 0x4453};
-    static inline const int kProbeIds[3] = {0x4461, 0x4462, 0x4463};
+    Bindings current_{};
+    std::array<int, 3> ids_{}; // 逻辑动作 → 已占用的物理 ID，0 表示未注册
+    static constexpr int kIds[] = {0x4451, 0x4452, 0x4453, 0x4461, 0x4462, 0x4463};
 };
 
 struct CaptureOutcome {
-    enum class Status { ok, none, passwordProtected, timeout };
+    enum class Status { ok, none, passwordProtected, timeout, changed };
     Status status = Status::none;
     std::string text; // UTF-8
     std::wstring sourceProcessExe; // 小写文件名（如 code.exe）
@@ -65,7 +71,7 @@ public:
 
     void confirmOrbSelection(std::function<void(CaptureOutcome)> callback);
 
-    // 主窗口消息转发：msg == kDandanMsgOrbPrecheck / kDandanMsgOrbClicked 时返回 true
+    // 透传 lParam 中的代次；有效点击返回 false，由主窗口发起复核。
     bool handleAppMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     bool handleTimer(UINT_PTR timerId); // kDandanTimerOrb* 时返回 true
 
@@ -77,13 +83,14 @@ private:
 // 全屏截图框选 + WinRT OCR：像素在内存流转 SoftwareBitmap，不落临时 PNG 文件
 class ScreenshotOcrController {
 public:
-    using CompleteCallback = std::function<void(const std::string& textUtf8, bool cancelled, const std::string& errorCode)>;
+    enum class Status { success, cancelled, captureFailed, tooSmall, tooLarge, noLanguage, failed, empty, timeout };
+    using CompleteCallback = std::function<void(Status, const std::string& textUtf8)>;
 
     explicit ScreenshotOcrController(MainThreadPoster poster);
     ~ScreenshotOcrController();
 
-    bool start(CompleteCallback onComplete);
-    void cancel(); // 用户取消（回调 cancelled=true）或外部退出清理
+    void start(std::function<void()> onRecognizing, CompleteCallback onComplete);
+    void cancel(); // 主动中止并丢弃回调；框选时按 Esc 则回调 cancelled
 
 private:
     struct Impl;

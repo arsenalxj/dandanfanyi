@@ -27,7 +27,7 @@ void drawHairline(Canvas& c, float y, float widthDip, const Theme& theme) {
 void drawBrandBitmap(Canvas& c, const std::wstring& path, ID2D1RenderTarget*& cachedRt,
                      bool& loaded, Microsoft::WRL::ComPtr<ID2D1Bitmap>& bmp,
                      const D2D1_RECT_F& rectDip) {
-    if (!loaded || cachedRt != c.target() || !bmp) {
+    if (!loaded || cachedRt != c.target()) {
         loaded = true;
         cachedRt = c.target();
         bmp.Reset();
@@ -55,10 +55,8 @@ void drawBrandBitmap(Canvas& c, const std::wstring& path, ID2D1RenderTarget*& ca
     }
 }
 
-std::vector<TextRun> runsWithAlpha(std::vector<TextRun> runs, float alphaMul) {
-    if (alphaMul >= 0.999f) return runs;
-    for (auto& r : runs) r.color.a *= alphaMul;
-    return runs;
+bool contains(const D2D1_RECT_F& rect, float x, float y) {
+    return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
 }
 
 void allocateResultHeights(float availableForResults, float primaryDesired, float aiDesired, bool aiVisible,
@@ -67,6 +65,11 @@ void allocateResultHeights(float availableForResults, float primaryDesired, floa
     if (!aiVisible) {
         outPrimary = std::min(primaryDesired, available);
         outAi = 0.0f;
+        return;
+    }
+    if (primaryDesired == 0) {
+        outPrimary = 0;
+        outAi = std::min(aiDesired, available);
         return;
     }
     float usable = std::max(0.0f, available - 1.0f);
@@ -86,42 +89,75 @@ void allocateResultHeights(float availableForResults, float primaryDesired, floa
 // ResultPaneView
 // ============================================================================
 
-void ResultPaneView::display(std::optional<Output> result, bool current, float slideDX, bool windowVisible, double nowSec) {
-    uint64_t newPub = result ? result->publication : 0;
-    bool isStale = result.has_value() && !current;
-    bool oldStale = output_.has_value() && !current_;
-    bool changed = (result.has_value() != output_.has_value()) || (result.has_value() && output_.has_value() && newPub != lastPublication_);
-    bool staleChanged = (isStale != oldStale);
-
-    if (changed || staleChanged) copiedUntilSec_ = -1;
-
-    if (result.has_value() && windowVisible && changed) {
-        revealStartSec_ = nowSec;
-        revealDx_ = slideDX;
-        revealDy_ = (slideDX == 0.0f) ? 4.0f : 0.0f;
-    }
-    if (changed && newPub != lastPublication_ && newPub != 0) {
-        scrollOffset_ = 0.0f; // 新结果滚回顶部
-    }
-    output_ = std::move(result);
+void ResultPaneView::display(const Output* result, bool current, float slideDX, double nowSec) {
+    const bool changed = result ? !source_ || result->publication != lastPublication_ : source_.has_value();
+    current = result && current;
+    if (!changed && current_ == current) return;
     current_ = current;
-    lastPublication_ = newPub;
+    clearSelection();
+    copyPressed_ = copyHovered_ = false;
+    feedbackUntilSec_ = -1;
+    if (!changed) return;
+
+    scrollOffset_ = 0;
+    docHeight_ = 24;
+    textLayout_.Reset();
+    titleLayout_.Reset();
+    secondaryRanges_.clear();
+    if (!result) {
+        source_.reset();
+        text_.clear();
+        title_.clear();
+        return;
+    }
+    source_ = result->source;
+    lastPublication_ = result->publication;
+    text_ = utf8ToWide(result->text);
+    title_ = utf8ToWide(sourceLabel(*source_));
+    revealStartSec_ = motion::reduceMotion() ? -1 : nowSec;
+    revealDx_ = slideDX;
+    revealDy_ = slideDX == 0 ? 4.0f : 0.0f;
 }
 
 float ResultPaneView::desiredHeight(Canvas& c) {
-    headerHeight_ = output_.has_value() ? 26.0f : 0.0f;
-    docHeight_ = 24.0f;
-    if (output_.has_value()) {
-        std::wstring wtext = utf8ToWide(output_->text);
-        std::vector<TextRun> runs = buildRuns(wtext, !current_, Theme::forDarkMode(false));
-        docHeight_ = std::max(22.0f, c.measureRichHeight(wtext, runs, 13.5f, 388.0f, 4.0f));
+    if (!source_) return 46.0f;
+    if (!titleLayout_) {
+        titleLayout_ = c.createTextLayout(title_, 11.0f, 304.0f);
+        if (titleLayout_) {
+            titlePrefix_ = {0, static_cast<UINT32>(std::min(title_.size(), title_.find(L' ')))};
+            titleLayout_->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, titlePrefix_);
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(titleLayout_->GetMetrics(&metrics))) titleWidth_ = metrics.width;
+        }
     }
-    return headerHeight_ + 22.0f + std::min(docHeight_, 240.0f);
+    if (!textLayout_) {
+        textLayout_ = c.createTextLayout(text_, 13.5f, 388.0f);
+        if (textLayout_ && source_ == OutputSource::dictionary) {
+            const size_t lineEnd = std::min(text_.size(), text_.find(L'\n'));
+            const size_t sep = text_.find(L"  /");
+            if (sep < lineEnd) {
+                DWRITE_TEXT_RANGE word{0, static_cast<UINT32>(sep)};
+                textLayout_->SetFontSize(16.0f, word);
+                textLayout_->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, word);
+                secondaryRanges_.push_back({word.length, static_cast<UINT32>(lineEnd - sep)});
+                textLayout_->SetFontSize(12.5f, secondaryRanges_.back());
+            }
+            const size_t lemma = text_.find(L"\n\n原形释义");
+            if (lemma != std::wstring::npos) {
+                secondaryRanges_.push_back({static_cast<UINT32>(lemma), static_cast<UINT32>(text_.size() - lemma)});
+                textLayout_->SetFontSize(12.0f, secondaryRanges_.back());
+            }
+        }
+        DWRITE_TEXT_METRICS metrics{};
+        if (textLayout_ && SUCCEEDED(textLayout_->GetMetrics(&metrics))) docHeight_ = std::max(22.0f, metrics.height);
+    }
+    return 48.0f + std::min(docHeight_, 240.0f);
 }
 
 void ResultPaneView::layout(const D2D1_RECT_F& b) {
     bounds = b;
-    headerHeight_ = output_.has_value() ? 26.0f : 0.0f;
+    copyRect_ = {b.right - 80.0f, b.top + 8.0f, b.right - 10.0f, b.top + 32.0f};
+    headerHeight_ = source_ ? 26.0f : 0.0f;
     float bw = std::max(1.0f, b.right - b.left);
     float bh = std::max(0.0f, b.bottom - b.top);
     float w = std::max(1.0f, bw - 32.0f);
@@ -131,41 +167,9 @@ void ResultPaneView::layout(const D2D1_RECT_F& b) {
     scrollOffset_ = std::clamp(scrollOffset_, 0.0f, maxScroll);
 }
 
-std::vector<TextRun> ResultPaneView::buildRuns(const std::wstring& text, bool isStale, const Theme& theme) const {
-    Color defaultColor = isStale ? theme.secondaryText : theme.text;
-    std::vector<TextRun> runs;
-    runs.push_back(TextRun{0, text.size(), 13.5f, 400, defaultColor});
-
-    if (output_ && output_->source == OutputSource::dictionary) {
-        size_t lineEnd = text.find(L'\n');
-        if (lineEnd == std::wstring::npos) lineEnd = text.size();
-        size_t sep = text.find(L"  /", 0);
-        if (sep != std::wstring::npos && sep < lineEnd) {
-            runs.push_back(TextRun{0, sep, 16.0f, 600, defaultColor});
-            runs.push_back(TextRun{sep, lineEnd - sep, 12.5f, 400, theme.secondaryText});
-        }
-        size_t lemma = text.find(L"\n\n原形释义");
-        if (lemma != std::wstring::npos) {
-            runs.push_back(TextRun{lemma, text.size() - lemma, 12.0f, 400, theme.secondaryText});
-        }
-    }
-    return runs;
-}
-
 void ResultPaneView::draw(Canvas& c, const Theme& theme, double nowSec) {
-    layout(bounds);
-
-    float alphaMul = 1.0f, dx = 0.0f, dy = 0.0f;
-    if (revealStartSec_ >= 0 && nowSec - revealStartSec_ < motion::kContentFade + 0.05) {
-        double dur = motion::reduceMotion() ? motion::kReducedFade : motion::kContentFade;
-        double t = std::clamp((nowSec - revealStartSec_) / dur, 0.0, 1.0);
-        double e = motion::easeOut(t);
-        alphaMul = motion::reduceMotion() ? 1.0f : static_cast<float>(t);
-        dx = motion::reduceMotion() ? 0.0f : static_cast<float>((1.0 - e) * revealDx_);
-        dy = motion::reduceMotion() ? 0.0f : static_cast<float>((1.0 - e) * revealDy_);
-    }
-
-    if (!output_.has_value()) {
+    if (bounds.bottom <= bounds.top) return;
+    if (!source_) {
         if (!placeholder.empty()) {
             c.drawText(placeholder, D2D1_RECT_F{bounds.left + 16, bounds.top + 11, bounds.right - 16, bounds.bottom},
                        12.5f, theme.secondaryText, 400, true, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, 4.0f, true);
@@ -173,47 +177,50 @@ void ResultPaneView::draw(Canvas& c, const Theme& theme, double nowSec) {
         return;
     }
 
+    float alphaMul = 1.0f, dx = 0.0f, dy = 0.0f;
+    if (revealStartSec_ >= 0 && nowSec - revealStartSec_ < motion::kContentFade) {
+        const double t = std::clamp((nowSec - revealStartSec_) / motion::kContentFade, 0.0, 1.0);
+        const float offset = static_cast<float>(1.0 - motion::easeOut(t));
+        alphaMul = static_cast<float>(t);
+        dx = offset * revealDx_;
+        dy = offset * revealDy_;
+    }
+    c.pushClip(bounds);
     c.pushTransform(1.0f, 1.0f, dx, dy, 0.0f, 0.0f);
 
-    Color lineColor = output_->source == OutputSource::dictionary ? theme.success : theme.text;
+    Color lineColor = source_ == OutputSource::dictionary ? theme.success : theme.text;
     lineColor.a *= alphaMul;
     float lineH = std::max(0.0f, (bounds.bottom - bounds.top) - 26.0f);
     if (lineH > 0) {
         c.fillRect(D2D1_RECT_F{bounds.left, bounds.top + 13.0f, bounds.left + 2.5f, bounds.top + 13.0f + lineH}, lineColor);
     }
 
-    std::wstring title = utf8ToWide(sourceLabel(output_->source));
-    size_t sp = title.find(L' ');
-    size_t prefixLen = (sp == std::wstring::npos) ? title.size() : sp;
-    Color prefixColor = (output_->source == OutputSource::dictionary ? theme.success : theme.text).withAlpha(alphaMul);
-    Color secColor = theme.secondaryText.withAlpha(alphaMul);
-    std::vector<TextRun> headRuns;
-    headRuns.push_back(TextRun{0, title.size(), 11.0f, 400, secColor});
-    headRuns.push_back(TextRun{0, prefixLen, 11.0f, 600, prefixColor});
-    D2D1_RECT_F headBox{bounds.left + 16.0f, bounds.top + 13.0f, bounds.right - 100.0f, bounds.top + 34.0f};
-    c.drawRichText(title, headRuns, headBox, 11.0f, secColor, 2.0f);
-
+    const Color secondary = theme.secondaryText.withAlpha(alphaMul);
+    c.drawRichLayout(titleLayout_.Get(), {bounds.left + 16, bounds.top + 13}, secondary, {&titlePrefix_, 1}, lineColor);
     if (!current_) {
-        float fullSourceW = textW(c, title, 11.0f, 400);
-        float sx = bounds.left + 16.0f + fullSourceW + 8.0f;
-        c.drawText(L"待更新", D2D1_RECT_F{sx, bounds.top + 13.0f, sx + 60.0f, bounds.top + 30.0f},
-                   11.0f, theme.warning.withAlpha(alphaMul), 400, false, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, 2.0f, true);
-    }
-
-    if (current_) {
-        bool copied = nowSec < copiedUntilSec_;
-        std::wstring ct = copied ? L"已复制" : L"复制";
-        c.drawText(ct, D2D1_RECT_F{bounds.right - 91.0f, bounds.top + 9.0f, bounds.right - 11.0f, bounds.top + 31.0f},
-                   11.0f, theme.text.withAlpha(alphaMul), 400, false, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 2.0f, false);
+        const float sx = bounds.left + 24.0f + titleWidth_;
+        c.drawText(L"待更新", makeRect(sx, bounds.top + 13, 60, 17), 11.0f, theme.warning.withAlpha(alphaMul), 400, false);
+    } else {
+        const bool feedback = nowSec < feedbackUntilSec_;
+        const auto label = !feedback ? L"复制" : (copySucceeded_ ? L"已复制" : L"复制失败");
+        const Color tint = !feedback ? theme.text : (copySucceeded_ ? theme.success : theme.error);
+        if (copyHovered_) c.fillRoundRect(copyRect_, 5.0f, copyPressed_ ? theme.separator : theme.subtle);
+        auto labelRect = copyRect_;
+        labelRect.right -= 6;
+        c.drawText(label, labelRect, 11.0f, tint.withAlpha(alphaMul), 400, false,
+                   DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
     c.pushClip(scrollRect_);
-    c.pushTransform(1.0f, 1.0f, 0.0f, -scrollOffset_, 0.0f, 0.0f);
-    std::wstring wtext = utf8ToWide(output_->text);
-    std::vector<TextRun> runs = runsWithAlpha(buildRuns(wtext, !current_, theme), alphaMul);
-    D2D1_RECT_F textBox{scrollRect_.left, scrollRect_.top, scrollRect_.right, scrollRect_.top + docHeight_ + 20.0f};
-    c.drawRichText(wtext, runs, textBox, 13.5f, theme.text.withAlpha(alphaMul), 4.0f);
-    c.popTransform();
+    const D2D1_POINT_2F origin{scrollRect_.left, scrollRect_.top - scrollOffset_};
+    for (const auto& box : highlights_) {
+        const float y = origin.y + box.top;
+        if (y + box.height <= scrollRect_.top || y >= scrollRect_.bottom) continue;
+        c.fillRect(makeRect(origin.x + box.left, y, std::max(2.0f, box.width), box.height),
+                   theme.accent.withAlpha(theme.dark ? 0.28f : 0.18f));
+    }
+    c.drawRichLayout(textLayout_.Get(), origin, current_ ? theme.text.withAlpha(alphaMul) : secondary,
+                     secondaryRanges_, secondary);
     c.popClip();
 
     float viewH = scrollRect_.bottom - scrollRect_.top;
@@ -225,27 +232,90 @@ void ResultPaneView::draw(Canvas& c, const Theme& theme, double nowSec) {
                         Color{theme.text.r, theme.text.g, theme.text.b, 0.22f});
     }
     c.popTransform();
+    c.popClip();
 }
 
 bool ResultPaneView::hitTest(float x, float y) const {
-    return x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
+    return contains(bounds, x, y);
 }
 
-void ResultPaneView::onMouseMove(float x, float y) { (void)x; (void)y; }
+bool ResultPaneView::copyHit(float x, float y) const {
+    return current_ && hitTest(x, y) && contains(copyRect_, x, y);
+}
+
+void ResultPaneView::clearSelection() {
+    selecting_ = false;
+    anchor_ = caret_ = 0;
+    highlights_.clear();
+}
+
+std::wstring ResultPaneView::selectedText() const {
+    const auto [start, end] = std::minmax(anchor_, caret_);
+    return text_.substr(start, end - start);
+}
+
+UINT32 ResultPaneView::positionAt(float x, float y) const {
+    BOOL trailing = FALSE, inside = FALSE;
+    DWRITE_HIT_TEST_METRICS cluster{};
+    if (FAILED(textLayout_->HitTestPoint(x - scrollRect_.left, y - scrollRect_.top + scrollOffset_,
+                                         &trailing, &inside, &cluster))) return caret_;
+    // DirectWrite 返回 UTF-16 字形簇边界；不能把代理对、组合字符或 CRLF 拆开。
+    return cluster.textPosition + (trailing ? cluster.length : 0);
+}
+
+void ResultPaneView::updateSelection(float x, float y) {
+    const auto pos = positionAt(x, y);
+    if (pos == caret_) return;
+    caret_ = pos;
+    if (caret_ == anchor_) {
+        highlights_.clear();
+        return;
+    }
+    const auto [start, end] = std::minmax(anchor_, caret_);
+    UINT32 count = 0;
+    auto measure = [&] {
+        return textLayout_->HitTestTextRange(start, end - start, 0, 0, highlights_.data(),
+                                              static_cast<UINT32>(highlights_.size()), &count);
+    };
+    HRESULT hr = measure();
+    if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)) {
+        highlights_.resize(count);
+        hr = measure();
+    }
+    highlights_.resize(SUCCEEDED(hr) ? count : 0);
+}
+
+void ResultPaneView::onMouseDown(float x, float y) {
+    clearSelection();
+    copyPressed_ = copyHovered_ = copyHit(x, y);
+    if (!current_ || !textLayout_ || !contains(scrollRect_, x, y)) return;
+    revealStartSec_ = -1;
+    selecting_ = true;
+    anchor_ = caret_ = positionAt(x, y);
+}
+
+void ResultPaneView::onMouseMove(float x, float y) {
+    copyHovered_ = !selecting_ && copyHit(x, y);
+    if (!selecting_) return;
+    const float outside = y - std::clamp(y, scrollRect_.top, scrollRect_.bottom);
+    if (outside != 0) {
+        const float maxScroll = std::max(0.0f, docHeight_ - (scrollRect_.bottom - scrollRect_.top));
+        scrollOffset_ = std::clamp(scrollOffset_ + std::clamp(outside, -24.0f, 24.0f), 0.0f, maxScroll);
+    }
+    updateSelection(x, y);
+}
 
 bool ResultPaneView::onMouseUp(float x, float y) {
-    if (canCopy() && x >= bounds.right - 91.0f && x <= bounds.right - 11.0f && y >= bounds.top + 9.0f && y <= bounds.top + 31.0f) {
-        if (onCopy) {
-            bool ok = onCopy();
-            copiedUntilSec_ = ok ? (motion::nowSeconds() + 1.5) : -1.0;
-        }
-        return true;
-    }
-    return false;
+    if (selecting_) updateSelection(x, y);
+    selecting_ = false;
+    const bool copy = copyPressed_ && copyHit(x, y);
+    copyPressed_ = false;
+    return copy;
 }
 
 void ResultPaneView::markCopyResult(bool ok) {
-    copiedUntilSec_ = ok ? (motion::nowSeconds() + 1.5) : -1.0;
+    copySucceeded_ = ok;
+    feedbackUntilSec_ = motion::nowSeconds() + 1.5;
 }
 
 void ResultPaneView::onWheel(int delta) {
@@ -279,10 +349,10 @@ MainView::MainView() {
     mergeBtn_.onClick = [this] { if (callbacks.onMergeLines) callbacks.onMergeLines(); };
 
     primaryBtn_.primary = true;
-    primaryBtn_.title = L"翻译  ↩";
-    primaryBtn_.onClick = [this] { if (callbacks.onPrimaryTranslate) callbacks.onPrimaryTranslate(); };
-    qwenBtn_.primary = false;
-    qwenBtn_.title = L"AI  Ctrl+Shift+↩";
+    primaryBtn_.onClick = [this] {
+        const auto& action = confirming_ ? callbacks.onStatusAction : callbacks.onPrimaryTranslate;
+        if (action) action();
+    };
     qwenBtn_.onClick = [this] { if (callbacks.onQwenTranslate) callbacks.onQwenTranslate(); };
 
     statusActionBtn_.onClick = [this] { if (callbacks.onStatusAction) callbacks.onStatusAction(); };
@@ -291,115 +361,118 @@ MainView::MainView() {
 float MainView::layout(Canvas& c, double nowSec) {
     const float W = 420.0f;
     const bool isRecognizing = model.isRecognizing;
-    bool qwenVis = model.aiVisible && !isRecognizing;
-    qwenVisible_ = qwenVis;
-
-    // 同步结果栏数据（display 内部幂等：仅 publication 或 stale 变化才触发动画/复位滚动）
-    primaryPane_.placeholder = isRecognizing ? L"" : model.primaryPlaceholder;
+    const bool pending = !isRecognizing && model.pendingConfirmation;
+    confirming_ = pending && !model.isWorking;
+    qwenVisible_ = model.aiVisible && !isRecognizing;
+    const bool compact = model.compactExternal && !isRecognizing;
+    const bool omitEmpty = compact || pending;
+    const bool showPrimary = model.primary.has_value() || !omitEmpty;
+    primaryPane_.placeholder = isRecognizing || omitEmpty ? L"" : model.primaryPlaceholder;
     qwenPane_.placeholder = model.aiPlaceholder;
-    if (isRecognizing) {
-        primaryPane_.display(std::nullopt, false, 0.0f, false, nowSec);
-        qwenPane_.display(std::nullopt, false, 0.0f, false, nowSec);
-    } else {
-        primaryPane_.display(model.primary, model.primaryCurrent, model.historySlideDX, true, nowSec);
-        qwenPane_.display(model.ai, model.aiCurrent, model.historySlideDX, true, nowSec);
-    }
+    primaryPane_.display(!isRecognizing && model.primary ? &*model.primary : nullptr,
+                         model.primaryCurrent, model.historySlideDX, nowSec);
+    qwenPane_.display(qwenVisible_ && model.ai ? &*model.ai : nullptr,
+                      model.aiCurrent, model.historySlideDX, nowSec);
 
     histPrev_.rect = makeRect(262, 4, 26, 26);
     histNext_.rect = makeRect(292, 4, 26, 26);
     pinBtn_.rect = makeRect(322, 4, 26, 26);
     ocrBtn_.rect = makeRect(352, 4, 26, 26);
     settingsBtn_.rect = makeRect(382, 4, 26, 26);
-    ocrBtn_.tooltip = L"截图 " + model.screenshotShortcutHint;
+    ocrBtn_.tooltip.assign(L"截图 ").append(model.screenshotShortcutHint);
     pinBtn_.symbol = model.pinned ? "pin.fill" : "pin";
     pinBtn_.active = model.pinned;
 
-    bool hasText = !isRecognizing && !trim(wideToUtf8(model.sourceText)).empty();
-    bool pending = !isRecognizing && model.pendingConfirmation;
+    const bool hasText = !isRecognizing && model.sourceText.find_first_not_of(L" \t\r\n\f\v\u00a0\u3000") != std::wstring::npos;
     dirPill_.title = model.directionTitle;
     dirPill_.locked = model.directionLocked;
     dirPill_.enabled = hasText;
     mergeBtn_.visible = !isRecognizing && model.sourceText.find(L'\n') != std::wstring::npos;
     clearBtn_.visible = !isRecognizing && !model.sourceText.empty();
-    primaryBtn_.enabled = hasText && !pending;
-    qwenBtn_.enabled = hasText && !pending;
+    primaryBtn_.title = confirming_ ? (model.confirmAi ? L"确认 AI 翻译" : L"确认并翻译")
+                                    : (compact ? L"翻译" : L"翻译  ↩");
+    primaryBtn_.enabled = hasText && (!pending || confirming_);
+    qwenBtn_.title = compact ? L"AI 翻译" : L"AI  Ctrl+Shift+↩";
+    qwenBtn_.visible = !pending;
+    qwenBtn_.enabled = hasText;
     histPrev_.enabled = !isRecognizing && model.canGoBackHistory;
     histNext_.enabled = !isRecognizing && model.canGoForwardHistory;
+    settingsBtn_.enabled = !isRecognizing;
+    ocrBtn_.enabled = !isRecognizing;
 
-    float measuredInput = model.sourceText.empty() ? 0.0f : c.measureTextHeight(model.sourceText, 15.0f, 400, 388.0f, true, 2.0f);
-    float resultMinimum = qwenVis ? 129.0f : 64.0f;
+    const float sourceWidth = compact ? 352.0f : 388.0f;
+    if (compact_ != compact || measuredSource_ != model.sourceText) {
+        compact_ = compact;
+        measuredSource_ = model.sourceText;
+        measuredInput_ = measuredSource_.empty() ? 0 : c.measureTextHeight(measuredSource_, 15.0f, 400, sourceWidth, true, 2.0f);
+    }
+    const float minInput = compact ? 26.0f : 47.0f;
+    const float actionHeight = compact ? 38.0f : 42.0f;
+    const float actionInset = compact ? 50.0f : 91.0f;
+    const float fixedHeight = actionInset + actionHeight + 1.0f + 31.0f;
+    const float resultMinimum = (showPrimary ? 64.0f : 0) + (qwenVisible_ ? 64.0f : 0) + (showPrimary && qwenVisible_ ? 1 : 0);
     float errorHeight = 0.0f;
     if (!model.detailBanner.empty()) {
-        float fullH = c.measureTextHeight(model.detailBanner, 11.5f, 400, 388.0f, true, 4.0f);
-        float available = maxPanelHeight_ - 165.0f - 47.0f - resultMinimum - 16.0f;
-        float viewport = std::min(std::min(fullH, 54.0f), std::max(20.0f, available));
-        errorHeight = viewport + 16.0f;
+        const float fullH = c.measureTextHeight(model.detailBanner, 11.5f, 400, 388.0f, true, 4.0f);
+        const float available = maxPanelHeight_ - fixedHeight - minInput - resultMinimum - 16.0f;
+        errorHeight = 16.0f + std::min({fullH, 54.0f, std::max(20.0f, available)});
     }
-    float maxInput = std::max(47.0f, maxPanelHeight_ - 165.0f - errorHeight - resultMinimum);
-    float inputHeight = std::min(std::max(47.0f, measuredInput), 124.0f);
-    inputHeight = std::min(inputHeight, maxInput);
-
-    topSepY_ = 34.0f;
-    inputSepY_ = 90.0f + inputHeight;
-    float toolTop = 48.0f + inputHeight + 8.0f;
-    float dirW = dirPill_.preferredWidth(c);
-    dirPill_.rect = makeRect(16, toolTop + 1, dirW, 22);
-    clearBtn_.rect = makeRect(378, toolTop - 1, 26, 26);
-    float mergeW = mergeBtn_.preferredWidth(c);
-    float mergeRight = clearBtn_.visible ? (clearBtn_.rect.left - 6.0f) : 404.0f;
-    mergeBtn_.rect = makeRect(mergeRight - mergeW, toolTop + 1, mergeW, 22);
-
-    float actionTop = 91.0f + inputHeight;
-    actionSepY_ = actionTop + 42.0f;
-    float pw = primaryBtn_.preferredWidth(c);
-    float qw = qwenBtn_.preferredWidth(c);
-    primaryBtn_.rect = makeRect(16, actionTop + 7, pw, 28);
-    qwenBtn_.rect = makeRect(16 + pw + 7, actionTop + 7, qw, 28);
-    primaryBtn_.visible = true;
-    qwenBtn_.visible = true;
-
+    const float maxInput = std::max(minInput, maxPanelHeight_ - fixedHeight - errorHeight - resultMinimum);
+    const float inputHeight = std::clamp(measuredInput_, minInput, std::min(compact ? 46.0f : 124.0f, maxInput));
+    const float actionTop = actionInset + inputHeight;
+    actionSepY_ = actionTop + actionHeight;
+    inputSepY_ = actionTop - 1;
+    const float actionCenter = actionTop + actionHeight / 2;
+    primaryBtn_.rect = makeRect(16, actionCenter - 14, primaryBtn_.preferredWidth(c), 28);
+    float controlsRight = primaryBtn_.rect.right;
+    if (qwenBtn_.visible) {
+        qwenBtn_.rect = makeRect(controlsRight + 7, actionCenter - 14, qwenBtn_.preferredWidth(c), 28);
+        controlsRight = qwenBtn_.rect.right;
+    }
+    const float toolCenter = compact ? actionCenter : 68.0f + inputHeight;
+    dirPill_.rect = makeRect(compact ? controlsRight + 7 : 16, toolCenter - 11, dirPill_.preferredWidth(c), 22);
+    if (compact) controlsRight = dirPill_.rect.right;
+    clearBtn_.rect = makeRect(378, compact ? 42 : toolCenter - 13, 26, 26);
+    if (mergeBtn_.visible) {
+        const float mergeW = mergeBtn_.preferredWidth(c);
+        mergeBtn_.rect = makeRect(compact ? controlsRight + 7 : clearBtn_.rect.left - 6 - mergeW, toolCenter - 11, mergeW, 22);
+        if (compact) controlsRight = mergeBtn_.rect.right;
+    }
     statusActionBtn_.title = model.statusActionTitle;
-    statusActionBtn_.visible = model.statusActionVisible;
+    statusActionBtn_.visible = model.statusActionVisible && !confirming_;
     float actionRightX = 404.0f;
     if (statusActionBtn_.visible) {
         float sw = statusActionBtn_.preferredWidth(c);
-        statusActionBtn_.rect = makeRect(actionRightX - sw, actionTop + 10, sw, 22);
+        statusActionBtn_.rect = makeRect(actionRightX - sw, actionCenter - 11, sw, 22);
         actionRightX = statusActionBtn_.rect.left - 7.0f;
     }
     statusPulseShown_ = model.isWorking;
     float pulseSpaceW = statusPulseShown_ ? 11.0f : 0.0f;
-    float maxStatusW = std::max(20.0f, actionRightX - qwenBtn_.rect.right - 16.0f - pulseSpaceW);
+    float maxStatusW = std::max(0.0f, actionRightX - controlsRight - 12.0f - pulseSpaceW);
     float statusTextW = std::min(maxStatusW, textW(c, model.statusText, 11.0f, 400));
     float statusTextLeft = actionRightX - statusTextW;
-    statusTextRect_ = makeRect(statusTextLeft, actionTop, statusTextW, 42.0f);
+    statusTextRect_ = makeRect(statusTextLeft, actionTop, statusTextW, actionHeight);
     statusPulseCenterX_ = statusTextLeft - 5.0f - 3.0f;
 
     errorRect_ = makeRect(0, actionSepY_ + 1.0f, W, errorHeight);
 
-    float chromeHeight = 165.0f + inputHeight + errorHeight;
-    float availableResults = std::max(0.0f, maxPanelHeight_ - chromeHeight);
-    float primaryDesiredH = (model.primary == std::nullopt || isRecognizing) ? 56.0f : std::max(64.0f, primaryPane_.desiredHeight(c));
-    float aiDesiredH = qwenVis ? std::max(64.0f, qwenPane_.desiredHeight(c)) : 0.0f;
+    const float chromeHeight = fixedHeight + inputHeight + errorHeight;
+    const float primaryDesiredH = !showPrimary ? 0 : (!model.primary || isRecognizing ? 56.0f : primaryPane_.desiredHeight(c));
+    const float aiDesiredH = qwenVisible_ ? std::max(64.0f, qwenPane_.desiredHeight(c)) : 0;
     float allocPrimary = 0, allocAI = 0;
-    allocateResultHeights(availableResults, primaryDesiredH, aiDesiredH, qwenVis, allocPrimary, allocAI);
-
-    preferredHeight_ = chromeHeight + allocPrimary + (qwenVis ? (allocAI + 1.0f) : 0.0f);
-
-    float resY = actionSepY_ + 1.0f + errorHeight;
-    primaryBounds_ = makeRect(0, resY, W, allocPrimary);
+    allocateResultHeights(maxPanelHeight_ - chromeHeight, primaryDesiredH, aiDesiredH, qwenVisible_, allocPrimary, allocAI);
+    const float gap = showPrimary && qwenVisible_ ? 1.0f : 0.0f;
+    primaryBounds_ = makeRect(0, errorRect_.bottom, W, allocPrimary);
     primaryPane_.layout(primaryBounds_);
-    if (qwenVis) {
-        qwenBounds_ = makeRect(0, primaryBounds_.bottom + 1.0f, W, allocAI);
-        qwenPane_.layout(qwenBounds_);
-    } else {
-        qwenBounds_ = makeRect(0, 0, 0, 0);
-        qwenPane_.layout(qwenBounds_);
-    }
-
-    footerSepY_ = preferredHeight_ - 31.0f;
-
-    childLayout_.sourceVisible = true;
-    childLayout_.sourceRect = makeRect(16, 48, 388, inputHeight);
+    qwenBounds_ = makeRect(0, primaryBounds_.bottom + gap, W, allocAI);
+    qwenPane_.layout(qwenBounds_);
+    footerSepY_ = qwenBounds_.bottom;
+    preferredHeight_ = footerSepY_ + 31.0f;
+    const float shortcutWidth = std::min(310.0f, textW(c, model.shortcutHint, 11.0f) + 12.0f);
+    shortcutRect_ = makeRect(10, footerSepY_ + 3, shortcutWidth, 26);
+    quitRect_ = makeRect(370, footerSepY_ + 3, 40, 26);
+    childLayout_.sourceVisible = !isRecognizing;
+    childLayout_.sourceRect = makeRect(16, compact ? 42.0f : 48.0f, sourceWidth, inputHeight);
     for (int i = 0; i < 3; ++i) childLayout_.keyFieldsVisible[i] = false;
     return preferredHeight_;
 }
@@ -416,10 +489,13 @@ void MainView::draw(Canvas& c, const Theme& theme, double nowSec) {
     ocrBtn_.draw(c, theme, nowSec);
     settingsBtn_.draw(c, theme, nowSec);
 
+    if (model.isRecognizing) {
+        c.drawText(model.sourcePlaceholder, childLayout_.sourceRect, 15.0f, theme.secondaryText);
+    }
     dirPill_.draw(c, theme, nowSec);
     if (mergeBtn_.visible) mergeBtn_.draw(c, theme, nowSec);
     if (clearBtn_.visible) clearBtn_.draw(c, theme, nowSec);
-    drawHairline(c, inputSepY_, W, theme);
+    if (!compact_) drawHairline(c, inputSepY_, W, theme);
 
     primaryBtn_.draw(c, theme, nowSec);
     qwenBtn_.draw(c, theme, nowSec);
@@ -447,54 +523,120 @@ void MainView::draw(Canvas& c, const Theme& theme, double nowSec) {
         }
     }
 
-    if (model.isRecognizing) {
-        // 识别期间隐藏旧结果（pane 已 display nullopt，画主栏占位框即可）
-        c.drawText(L"", primaryBounds_, 11.0f, theme.text);
-    } else {
+    if (!model.isRecognizing) {
         primaryPane_.draw(c, theme, nowSec);
         if (qwenVisible_) {
-            drawHairline(c, primaryBounds_.bottom, W, theme);
+            if (primaryBounds_.bottom > primaryBounds_.top) drawHairline(c, primaryBounds_.bottom, W, theme);
             qwenPane_.draw(c, theme, nowSec);
         }
     }
 
     drawHairline(c, footerSepY_, W, theme);
-    Color sc = model.shortcutConflict ? theme.warning : theme.secondaryText;
-    c.drawText(model.shortcutHint, D2D1_RECT_F{16, footerSepY_ + 1, 250, footerSepY_ + 31}, 11.0f, sc, 400, false,
-               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.0f, true);
-    c.drawText(L"退出", D2D1_RECT_F{W - 16 - 80, footerSepY_ + 1, W - 16, footerSepY_ + 31}, 11.0f, theme.secondaryText, 400, false,
-               DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.0f, false);
+    const bool hoverShortcut = hoveredFooter_ == FooterLink::shortcut;
+    const bool hoverQuit = hoveredFooter_ == FooterLink::quit;
+    if (hoverShortcut) c.fillRoundRect(shortcutRect_, 5, theme.subtle);
+    if (hoverQuit) c.fillRoundRect(quitRect_, 5, theme.subtle);
+    const Color sc = model.shortcutConflict ? theme.warning : (hoverShortcut ? theme.text : theme.secondaryText);
+    c.drawText(model.shortcutHint, shortcutRect_, 11.0f, sc, 400, false,
+               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.0f, true);
+    c.drawText(L"退出", quitRect_, 11.0f, hoverQuit ? theme.text : theme.secondaryText, 400, false,
+               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
-void MainView::onMouse(int mouseType, float x, float y, int wheelDelta, double nowSec) {
-    if (mouseType == 0 || mouseType == 1 || mouseType == 2) {
-        IconButton* arr[6] = {&histPrev_, &histNext_, &pinBtn_, &ocrBtn_, &settingsBtn_, &clearBtn_};
-        for (auto* b : arr) {
-            if (!b->visible) { b->onMouseLeave(); continue; }
-            if (mouseType == 0) b->onMouseMove(x, y);
-            else if (mouseType == 1) { b->onMouseDown(x, y); }
-            else if (mouseType == 2) b->onMouseUp(x, y);
-        }
-        auto routeGeneric = [&](auto& btn) {
-            if (!btn.visible) return;
-            if (mouseType == 0) btn.onMouseMove(x, y);
-            else if (mouseType == 1) btn.onMouseDown(x, y);
-            else if (mouseType == 2) btn.onMouseUp(x, y);
-        };
-        routeGeneric(dirPill_);
-        routeGeneric(mergeBtn_);
-        routeGeneric(primaryBtn_);
-        routeGeneric(qwenBtn_);
-        routeGeneric(statusActionBtn_);
+MainView::FooterLink MainView::footerAt(float x, float y) const {
+    if (!model.isRecognizing && contains(shortcutRect_, x, y)) return FooterLink::shortcut;
+    if (contains(quitRect_, x, y)) return FooterLink::quit;
+    return FooterLink::none;
+}
 
-        if (mouseType == 0) { primaryPane_.onMouseMove(x, y); if (qwenVisible_) qwenPane_.onMouseMove(x, y); }
-        if (mouseType == 2) {
-            if (!primaryPane_.onMouseUp(x, y) && qwenVisible_) qwenPane_.onMouseUp(x, y);
+std::wstring_view MainView::actionHint(float x, float y) const {
+    if (histPrev_.hitTest(x, y)) return L"上一条历史记录 (Ctrl+[)";
+    if (histNext_.hitTest(x, y)) return L"下一条历史记录 (Ctrl+])";
+    if (pinBtn_.hitTest(x, y)) return model.pinned ? L"取消置顶 (Ctrl+P)" : L"置顶 (Ctrl+P)";
+    if (ocrBtn_.hitTest(x, y)) return ocrBtn_.tooltip;
+    if (settingsBtn_.hitTest(x, y)) return L"设置";
+    if (clearBtn_.hitTest(x, y)) return L"清空原文";
+    if (dirPill_.hitTest(x, y)) return L"切换翻译方向 (Ctrl+L)";
+    if (mergeBtn_.hitTest(x, y)) return L"合并原文中的换行";
+    if (primaryBtn_.hitTest(x, y)) {
+        if (confirming_) return primaryBtn_.title;
+        return L"翻译 (Enter)";
+    }
+    if (qwenBtn_.hitTest(x, y)) return L"AI 翻译 (Ctrl+Shift+Enter)";
+    if (statusActionBtn_.hitTest(x, y)) return statusActionBtn_.title;
+    if (primaryPane_.copyHit(x, y)) return L"复制完整译文 (Ctrl+Shift+C)";
+    if (qwenPane_.copyHit(x, y)) return L"复制完整 AI 译文 (Ctrl+Alt+C)";
+    switch (footerAt(x, y)) {
+    case FooterLink::shortcut: return model.shortcutConflict ? L"快捷键冲突，点击修改" : L"设置快捷键";
+    case FooterLink::quit: return L"退出蛋蛋翻译";
+    default: return {};
+    }
+}
+
+std::wstring MainView::tooltipAt(float x, float y) const {
+    return std::wstring(actionHint(x, y));
+}
+
+bool MainView::handAt(float x, float y) const {
+    return !actionHint(x, y).empty();
+}
+
+void MainView::clearSelection() {
+    primaryPane_.clearSelection();
+    qwenPane_.clearSelection();
+}
+
+void MainView::copyResult(ResultPaneView& pane, const std::wstring& text) {
+    const bool ok = callbacks.onCopy && callbacks.onCopy(text);
+    if (&pane == &primaryPane_) markPrimaryCopied(ok);
+    else markAiCopied(ok);
+}
+
+bool MainView::copySelection() {
+    for (auto* pane : {&primaryPane_, &qwenPane_}) {
+        if (!pane->hasSelection()) continue;
+        copyResult(*pane, pane->selectedText());
+        return true;
+    }
+    return false;
+}
+
+void MainView::onMouse(int mouseType, float x, float y, int wheelDelta, double /*nowSec*/) {
+    if (mouseType == 3) {
+        for (auto* pane : {&primaryPane_, &qwenPane_}) {
+            if (pane->hitTest(x, y)) {
+                pane->onWheel(wheelDelta);
+                pane->onMouseMove(x, y);
+            }
         }
-        (void)nowSec;
-    } else if (mouseType == 3) {
-        if (qwenVisible_ && qwenPane_.hitTest(x, y)) qwenPane_.onWheel(wheelDelta);
-        else if (primaryPane_.hitTest(x, y)) primaryPane_.onWheel(wheelDelta);
+        return;
+    }
+    auto route = [&](auto& btn) {
+        if (mouseType == 0) btn.onMouseMove(x, y);
+        else if (mouseType == 1) btn.onMouseDown(x, y);
+        else if (mouseType == 2) btn.onMouseUp(x, y);
+        else if (mouseType == 4) btn.onMouseLeave();
+    };
+    for (auto* btn : {&histPrev_, &histNext_, &pinBtn_, &ocrBtn_, &settingsBtn_, &clearBtn_}) route(*btn);
+    route(dirPill_);
+    route(mergeBtn_);
+    route(primaryBtn_);
+    route(qwenBtn_);
+    route(statusActionBtn_);
+    for (auto* pane : {&primaryPane_, &qwenPane_}) {
+        if (mouseType == 0) pane->onMouseMove(x, y);
+        else if (mouseType == 1) pane->onMouseDown(x, y);
+        else if (mouseType == 2 && pane->onMouseUp(x, y)) copyResult(*pane, pane->outputText());
+        else if (mouseType == 4) pane->onMouseLeave();
+    }
+    hoveredFooter_ = mouseType == 4 ? FooterLink::none : footerAt(x, y);
+    if (mouseType == 1) pressedFooter_ = hoveredFooter_;
+    if (mouseType == 2) {
+        const auto pressed = pressedFooter_;
+        pressedFooter_ = FooterLink::none;
+        if (pressed != hoveredFooter_) return;
+        if (pressed == FooterLink::shortcut && callbacks.onOpenShortcutSettings) callbacks.onOpenShortcutSettings();
+        else if (pressed == FooterLink::quit && callbacks.onQuit) callbacks.onQuit();
     }
 }
 
@@ -502,19 +644,8 @@ void MainView::onMouse(int mouseType, float x, float y, int wheelDelta, double n
 // SettingsView
 // ============================================================================
 
-namespace {
-std::wstring hotKeyActionTitle(HotKeyAction a) {
-    switch (a) {
-    case HotKeyAction::toggleInput: return L"唤起窗口";
-    case HotKeyAction::translateSelection: return L"划词翻译";
-    case HotKeyAction::translateScreenshot: return L"截图翻译";
-    }
-    return L"";
-}
-} // namespace
-
 SettingsView::SettingsView() {
-    tabs_.labels = {L"触发", L"常规", L"服务"};
+    tabs_.rect = makeRect(16, 48, 388, 30);
     tabs_.onSelect = [this](size_t idx) {
         if (idx != selectedTab_) {
             selectedTab_ = idx;
@@ -556,18 +687,22 @@ SettingsView::SettingsView() {
 }
 
 void SettingsView::setTab(size_t tab, bool animated, double nowSec) {
-    selectedTab_ = tab;
+    pressedLink_ = Link::none;
+    pressedApp_.clear();
     tabs_.select(tab, animated, nowSec);
+    selectedTab_ = tabs_.selectedIndex;
     scrollY_ = 0;
 }
 
 void SettingsView::layout(Canvas& c, float windowHeightDip, double nowSec) {
     windowHeight_ = windowHeightDip;
     backRect_ = makeRect(12, 6, 52, 26);
-    tabs_.rect = makeRect(16, 48, 388, 30);
-    tabs_.selectedIndex = selectedTab_;
-    bodyTop_ = 84.0f;
     bodyBottom_ = windowHeight_ - 10.0f;
+    if (!model.saveError.empty()) {
+        const float height = std::min(54.0f, c.measureTextHeight(model.saveError, 11.5f, 400, 388.0f));
+        saveErrorRect_ = makeRect(16, bodyBottom_ - height, 388, height);
+        bodyBottom_ = saveErrorRect_.top - 8.0f;
+    }
 
     for (int pass = 0; pass < 2; ++pass) {
         texts_.clear();
@@ -576,7 +711,7 @@ void SettingsView::layout(Canvas& c, float windowHeightDip, double nowSec) {
         float topInset = (selectedTab_ == 1) ? 6.0f : 4.0f;
         if (selectedTab_ == 0) layoutTriggers(c, nowSec);
         else if (selectedTab_ == 1) layoutGeneral(c, nowSec);
-        else layoutServices(c, nowSec);
+        else layoutServices(c);
 
         float viewH = std::max(1.0f, bodyBottom_ - bodyTop_ - topInset);
         float maxScroll = std::max(0.0f, contentHeight_ - viewH);
@@ -599,7 +734,6 @@ void SettingsView::layoutTriggers(Canvas& c, double nowSec) {
     addText(L"输入翻译", 16, 200, y, 22, 11.5f, 600, 1, false);
     float rw = textW(c, L"恢复默认", 11.0f, 400);
     restoreRect_ = makeRect(404.0f - rw - 4.0f, y, rw + 4.0f, 22);
-    restoreVisible_ = true;
 
     // conflictLabel（仅非空时占高度与间距）
     conflictVisible_ = !model.conflictLabelText.empty();
@@ -642,13 +776,12 @@ void SettingsView::layoutTriggers(Canvas& c, double nowSec) {
     orbSwitch_.rect = makeRect(404.0f - 28.0f, y + (33.0f - 18.0f) * 0.5f, 28, 18);
 
     // 排除应用区块（仅浮标开启时显示）
-    blacklistVisible_ = model.floatingOrbOn;
-    if (blacklistVisible_) {
+    addAppBtn_.visible = model.floatingOrbOn;
+    if (addAppBtn_.visible) {
         float hy = nextItem(22);
         addText(L"排除应用", 16, 200, hy, 22, 11.0f, 400, 1, false);
         float aw = addAppBtn_.preferredWidth(c);
         addAppBtn_.rect = makeRect(404.0f - aw, hy, aw, 22);
-        addAppBtn_.visible = true;
 
         // chips 换行（maxRowWidth = 370，与源码一致）；yRaw 最终停在内容底边（不含尾部间距），由下方分割线统一推进
         float chipsStartRaw = yRaw;
@@ -667,7 +800,7 @@ void SettingsView::layoutTriggers(Canvas& c, double nowSec) {
                 accRowW = 0.0f;
             }
             float rowY = toScreenY(chipsStartRaw + localY, topInset);
-            chips_.push_back(ChipItem{makeRect(xCursor, rowY, cw, chipH), app.id, removable});
+            chips_.push_back(ChipItem{makeRect(xCursor, rowY, cw, chipH), app.id, std::move(label), removable});
             xCursor += cw + 6.0f;
             accRowW += fitPlus;
         }
@@ -723,22 +856,13 @@ void SettingsView::layoutGeneral(Canvas& c, double nowSec) {
     contentHeight_ = yRaw;
 }
 
-float SettingsView::measureServiceSection(Canvas& c, bool isMachine, float /*startScreenY*/, float startRawY, float topInset, double nowSec, ServiceLayout& out) {
-    (void)nowSec;
+float SettingsView::measureServiceSection(Canvas& c, bool isMachine, float startRawY, float topInset, ServiceLayout& out) {
     float yr = startRawY;
     const float formSpacing = 8.0f;
     auto take = [&](float h) -> float { float sy = toScreenY(yr, topInset); yr += h + formSpacing; return sy; };
-    auto addText = [&](const std::wstring& t, float x, float w, float y, float h, float size, int weight, int kind, bool alignRight) {
-        texts_.push_back(TextItem{t, makeRect(x, y, w, h), size, weight, kind, false});
-        (void)alignRight;
-    };
-
-    bool ready = model.credsReady;
-    bool saving = model.credsSaving;
-    bool complete = isMachine
-        ? (!model.savedCreds.alibabaAccessKeyID.empty() && !model.savedCreds.alibabaAccessKeySecret.empty())
-        : !model.savedCreds.qwenAPIKey.empty();
-    bool partial = isMachine
+    const bool ready = model.credsReady && !model.credsLoading;
+    const bool saving = model.credsSaving;
+    const bool hasCreds = isMachine
         ? (!model.savedCreds.alibabaAccessKeyID.empty() || !model.savedCreds.alibabaAccessKeySecret.empty())
         : !model.savedCreds.qwenAPIKey.empty();
 
@@ -756,93 +880,72 @@ float SettingsView::measureServiceSection(Canvas& c, bool isMachine, float /*sta
     }
 
     // 保存 / 移除 行
-    bool confirming = isMachine ? model.confirmRemoveMachine : model.confirmRemoveAi;
+    const bool confirming = ready && hasCreds && (isMachine ? model.confirmRemoveMachine : model.confirmRemoveAi);
+    out.removeEnabled = ready && !saving && hasCreds && !confirming;
     auto& saveBtn = isMachine ? saveBtnM_ : saveBtnA_;
     saveBtn.enabled = ready && !saving && !confirming;
     float sy = take(28);
     float sw = saveBtn.preferredWidth(c);
     saveBtn.rect = makeRect(16, sy, sw, 28);
-    out.saveBtnRect = saveBtn.rect;
     float removeW = textW(c, L"移除", 11.5f, 400);
     out.removeBtnRect = makeRect(404.0f - removeW - 4.0f, sy, removeW + 4.0f, 28);
 
     // 移除二次确认块（块高 = 18 + 6 + 28 = 52，块后 formSpacing = 8）
-    out.confirmVisible = confirming;
+    auto& cBtn = isMachine ? confirmBtnM_ : confirmBtnA_;
+    auto& xBtn = isMachine ? cancelBtnM_ : cancelBtnA_;
+    cBtn.visible = xBtn.visible = confirming;
+    cBtn.enabled = xBtn.enabled = confirming && !saving;
     if (confirming) {
         float wy = toScreenY(yr, topInset);
-        addText(L"确认移除该服务配置？", 16, 388, wy, 18, 11.0f, 400, 2, false);
+        texts_.push_back({L"确认移除该服务配置？", makeRect(16, wy, 388, 18), 11.0f, 400, 2, false});
         float by = toScreenY(yr + 18.0f + 6.0f, topInset);
-        auto& cBtn = isMachine ? confirmBtnM_ : confirmBtnA_;
-        auto& xBtn = isMachine ? cancelBtnM_ : cancelBtnA_;
-        cBtn.enabled = ready && !saving;
-        xBtn.enabled = !saving;
         float cw = cBtn.preferredWidth(c);
         cBtn.rect = makeRect(16, by, cw, 28);
         float xw = xBtn.preferredWidth(c);
         xBtn.rect = makeRect(16 + cw + 8.0f, by, xw, 28);
-        out.confirmBtnRect = cBtn.rect;
-        out.cancelBtnRect = xBtn.rect;
-        out.confirmBoxRect = makeRect(16, wy, 388, (by + 28.0f) - wy);
         yr += 52.0f + formSpacing;
     }
 
     // message
     const std::wstring& msg = isMachine ? model.machineMsg : model.aiMsg;
-    out.msgVisible = !msg.empty();
-    if (out.msgVisible) {
+    if (!msg.empty()) {
         bool isErr = isMachine ? model.machineMsgError : model.aiMsgError;
         float mh = std::max(15.0f, c.measureTextHeight(msg, 11.0f, 400, 388.0f, true, 2.0f));
         float my = take(mh);
-        out.msgRect = makeRect(16, my, 388, mh);
-        addText(msg, 16, 388, my, mh, 11.0f, 400, isErr ? 3 : 1, false);
+        texts_.push_back({msg, makeRect(16, my, 388, mh), 11.0f, 400, isErr ? 3 : 1, true});
     }
 
     // 去掉最后一次多算的内部 formSpacing（区块外部由外层 stack 再统一加 10）
-    out.totalHeight = yr - formSpacing - startRawY;
-    (void)complete; (void)partial;
-    return out.totalHeight;
+    return yr - formSpacing - startRawY;
 }
 
-void SettingsView::layoutServices(Canvas& c, double nowSec) {
+void SettingsView::layoutServices(Canvas& c) {
     const float topInset = 4.0f, stackSpacing = 10.0f;
     float yRaw = 0.0f;
     auto takeOuter = [&](float h) -> float { float sy = toScreenY(yRaw, topInset); yRaw += h + stackSpacing; return sy; };
 
-    loadMsgVisible_ = !model.credsReady;
-    if (loadMsgVisible_) {
-        std::wstring msg = model.credsLoadMessage;
+    if (!model.credsReady) {
+        const auto& msg = model.credsLoadMessage;
         float lh = std::max(16.0f, c.measureTextHeight(msg, 11.0f, 400, 388.0f, true, 2.0f));
         float ly = takeOuter(lh);
         loadMsgRect_ = makeRect(16, ly, 388, lh);
         texts_.push_back(TextItem{msg, loadMsgRect_, 11.0f, 400, model.credsLoadIsError ? 3 : 1, true});
     }
 
-    retryVisible_ = !model.credsReady && !model.credsLoading;
-    if (retryVisible_) {
+    retryBtn_.visible = !model.offline && !model.credsReady && !model.credsLoading;
+    if (retryBtn_.visible) {
         float ry = takeOuter(28);
         retryBtn_.enabled = !model.credsSaving && !model.credsLoading;
         float rw = retryBtn_.preferredWidth(c);
         retryBtn_.rect = makeRect(16, ry, rw, 28);
-        retryBtnRect_ = retryBtn_.rect;
     }
 
-    float mStart = yRaw;
-    measureServiceSection(c, true, toScreenY(yRaw, topInset), mStart, topInset, nowSec, machineSec_);
-    yRaw = mStart + machineSec_.totalHeight + stackSpacing;
-    separators_.push_back(makeRect(16, toScreenY(yRaw - stackSpacing, topInset), 388, 1)); // 分割线占 stack 一个 item 位置
-
-    // 分割线自身占 1 DIP + 外层间距 10：上面 yRaw 已加了一个 stackSpacing，需要再加分割线 1 + 间距 10 太厚，精确对齐：
-    // 外层 stack items: [loadMessage?, retryButton?, machineSection, separator, aiSection, note]
-    // machineSection 结束后加 stackSpacing(10) 到 separator 顶；separator 占 1 后再加 stackSpacing(10) 到 aiSection
-    yRaw = mStart + machineSec_.totalHeight + stackSpacing; // separator 起点 yRaw
-    separators_.back() = makeRect(16, toScreenY(yRaw, topInset), 388, 1);
+    yRaw += measureServiceSection(c, true, yRaw, topInset, machineSec_) + stackSpacing;
+    separators_.push_back(makeRect(16, toScreenY(yRaw, topInset), 388, 1));
     yRaw += 1.0f + stackSpacing;
+    yRaw += measureServiceSection(c, false, yRaw, topInset, aiSec_) + stackSpacing;
 
-    float aStart = yRaw;
-    measureServiceSection(c, false, toScreenY(yRaw, topInset), aStart, topInset, nowSec, aiSec_);
-    yRaw = aStart + aiSec_.totalHeight + stackSpacing;
-
-    std::wstring note = L"仅存本机钥匙串，AI 需手动触发";
+    const std::wstring note = L"密钥仅保存在本机的 Windows 凭据管理器中，AI 需手动触发。";
     float nh = std::max(15.0f, c.measureTextHeight(note, 11.0f, 400, 388.0f, true, 2.0f));
     float ny = toScreenY(yRaw, topInset);
     noteRect_ = makeRect(16, ny, 388, nh);
@@ -850,17 +953,9 @@ void SettingsView::layoutServices(Canvas& c, double nowSec) {
     yRaw += nh;
 
     contentHeight_ = yRaw;
-
-    // 确认块展开淡入计时
-    if (model.confirmRemoveMachine && !prevConfirmM_) confirmShownAtM_ = nowSec;
-    if (model.confirmRemoveAi && !prevConfirmA_) confirmShownAtA_ = nowSec;
-    prevConfirmM_ = model.confirmRemoveMachine;
-    prevConfirmA_ = model.confirmRemoveAi;
 }
 
-void SettingsView::drawServiceSection(Canvas& c, const Theme& theme, bool isMachine, const ServiceLayout& sl, double nowSec) const {
-    // 注意：此方法画的是与 layout 坐标一致的外部矩形（keyOuterRect、removeBtn 文字、确认块描边），文本由统一 texts_ 绘制
-    (void)nowSec;
+void SettingsView::drawServiceSection(Canvas& c, const Theme& theme, bool isMachine, const ServiceLayout& sl) const {
     for (int i = 0; i < sl.keyCount; ++i) {
         c.fillRoundRect(sl.keyOuterRect[i], 6.0f, theme.background);
         D2D1_RECT_F b = sl.keyOuterRect[i];
@@ -884,12 +979,7 @@ void SettingsView::drawServiceSection(Canvas& c, const Theme& theme, bool isMach
     c.drawText(st, sl.statusRect, 11.0f, stc, 400, false,
                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.0f, false);
 
-    // 移除红色文字按钮
-    bool hasCreds = isMachine
-        ? (!model.savedCreds.alibabaAccessKeyID.empty() || !model.savedCreds.alibabaAccessKeySecret.empty())
-        : !model.savedCreds.qwenAPIKey.empty();
-    bool remEnabled = ready && !model.credsSaving && hasCreds && !(isMachine ? model.confirmRemoveMachine : model.confirmRemoveAi);
-    Color remColor = theme.error.withAlpha(remEnabled ? 1.0f : 0.45f);
+    const Color remColor = theme.error.withAlpha(sl.removeEnabled ? 1.0f : 0.45f);
     c.drawText(L"移除", sl.removeBtnRect, 11.5f, remColor, 400, false,
                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.0f, false);
 }
@@ -898,6 +988,7 @@ void SettingsView::draw(Canvas& c, const Theme& theme, double nowSec) {
     const float W = 420.0f;
     // 顶部导航栏（高 38）：左「‹ 返回」，右「图标 + 蛋蛋翻译」（严格按源码顺序）
     drawHairline(c, 38.0f, W, theme);
+    if (hoveredBack_) c.fillRoundRect(backRect_, 5, theme.subtle);
     c.drawText(L"‹ 返回", D2D1_RECT_F{12, 4, 80, 34}, 12.5f, theme.text, 500, false,
                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.0f, false);
     float brandTitleW = textW(c, L"蛋蛋翻译", 13.0f, 600);
@@ -933,15 +1024,11 @@ void SettingsView::draw(Canvas& c, const Theme& theme, double nowSec) {
                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.0f, false);
         for (int i = 0; i < 3; ++i) recorderBtns_[i].draw(c, theme, nowSec);
         orbSwitch_.draw(c, theme, nowSec);
-        if (blacklistVisible_) {
+        if (addAppBtn_.visible) {
             addAppBtn_.draw(c, theme, nowSec);
             for (const auto& chip : chips_) {
                 c.fillRoundRect(chip.rect, 10.0f, theme.subtle);
-                std::wstring label;
-                for (const auto& app : model.excludedApps) {
-                    if (app.id == chip.id) { label = utf8ToWide(chip.removable ? app.name + " ×" : app.name); break; }
-                }
-                c.drawText(label, chip.rect, 11.0f, chip.removable ? theme.secondaryText : theme.secondaryText.withAlpha(0.6f),
+                c.drawText(chip.label, chip.rect, 11.0f, chip.removable ? theme.secondaryText : theme.secondaryText.withAlpha(0.6f),
                            400, false, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.0f, true);
             }
         }
@@ -951,20 +1038,21 @@ void SettingsView::draw(Canvas& c, const Theme& theme, double nowSec) {
         instantSwitch_.draw(c, theme, nowSec);
     } else {
         retryBtn_.draw(c, theme, nowSec);
-        drawServiceSection(c, theme, true, machineSec_, nowSec);
+        drawServiceSection(c, theme, true, machineSec_);
         saveBtnM_.draw(c, theme, nowSec);
-        if (machineSec_.confirmVisible) {
-            confirmBtnM_.draw(c, theme, nowSec);
-            cancelBtnM_.draw(c, theme, nowSec);
-        }
-        drawServiceSection(c, theme, false, aiSec_, nowSec);
+        confirmBtnM_.draw(c, theme, nowSec);
+        cancelBtnM_.draw(c, theme, nowSec);
+        drawServiceSection(c, theme, false, aiSec_);
         saveBtnA_.draw(c, theme, nowSec);
-        if (aiSec_.confirmVisible) {
-            confirmBtnA_.draw(c, theme, nowSec);
-            cancelBtnA_.draw(c, theme, nowSec);
-        }
+        confirmBtnA_.draw(c, theme, nowSec);
+        cancelBtnA_.draw(c, theme, nowSec);
     }
     c.popClip();
+    if (!model.saveError.empty()) {
+        drawHairline(c, bodyBottom_ + 1, W, theme);
+        c.drawText(model.saveError, saveErrorRect_, 11.5f, theme.error, 400, true,
+                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, 0, true);
+    }
 }
 
 ChildLayout SettingsView::childLayout(bool settingsPageVisible) const {
@@ -996,98 +1084,84 @@ ChildLayout SettingsView::childLayout(bool settingsPageVisible) const {
     return cl;
 }
 
-void SettingsView::onMouse(int mouseType, float x, float y, int wheelDelta, double nowSec) {
-    // TabBar
-    if (tabs_.hitTest(x, y)) {
-        if (mouseType == 0) tabs_.onMouseMove(x, y);
-        else if (mouseType == 1) tabs_.onMouseDown(x, y);
-        else if (mouseType == 2) tabs_.onMouseUp(x, y);
-    } else {
-        if (mouseType == 0) tabs_.onMouseLeave();
-        else if (mouseType == 2) tabs_.onMouseUp(-100, -100);
-    }
-
-    // 返回按钮
-    if (mouseType == 0) hoveredBack_ = hit(backRect_, x, y);
-    else if (mouseType == 2 && hit(backRect_, x, y)) {
-        if (callbacks.onBack) callbacks.onBack();
-        return;
-    }
-
-    if (mouseType == 3) {
-        if (insideBody(x, y)) {
-            float topInset = (selectedTab_ == 1) ? 6.0f : 4.0f;
-            float viewH = std::max(1.0f, bodyBottom_ - bodyTop_ - topInset);
-            float maxScroll = std::max(0.0f, contentHeight_ - viewH);
-            scrollY_ = std::clamp(scrollY_ - (static_cast<float>(wheelDelta) / 120.0f) * 36.0f, 0.0f, maxScroll);
-        }
-        return;
-    }
-
-    bool inBody = insideBody(x, y);
+SettingsView::Link SettingsView::linkAt(float x, float y, const std::string*& appId) const {
+    if (contains(backRect_, x, y)) return Link::back;
+    if (!insideBody(x, y)) return Link::none;
     if (selectedTab_ == 0) {
-        if (mouseType == 0) hoveredRestore_ = inBody && hit(restoreRect_, x, y);
-        for (int i = 0; i < 3; ++i) {
-            auto& b = recorderBtns_[i];
-            if (!inBody && mouseType != 2) b.onMouseLeave();
-            else if (mouseType == 0) b.onMouseMove(x, y);
-            else if (mouseType == 1 && inBody) b.onMouseDown(x, y);
-            else if (mouseType == 2) b.onMouseUp(x, y);
-        }
-        if (inBody || mouseType == 2) {
-            if (mouseType == 0) {
-                orbSwitch_.onMouseMove(x, y);
-                addAppBtn_.onMouseMove(x, y);
-            } else if (mouseType == 1 && inBody) {
-                orbSwitch_.onMouseDown(x, y);
-                addAppBtn_.onMouseDown(x, y);
-            } else if (mouseType == 2) {
-                orbSwitch_.onMouseUp(x, y);
-                addAppBtn_.onMouseUp(x, y);
+        if (contains(restoreRect_, x, y)) return Link::restore;
+        for (const auto& chip : chips_) {
+            if (chip.removable && contains(chip.rect, x, y)) {
+                appId = &chip.id;
+                return Link::removeApp;
             }
         }
-        if (mouseType == 2 && inBody) {
-            if (hit(restoreRect_, x, y) && callbacks.onRestoreDefaults) callbacks.onRestoreDefaults();
-            else {
-                for (const auto& chip : chips_) {
-                    if (chip.removable && hit(chip.rect, x, y)) {
-                        if (callbacks.onRemoveExcluded) callbacks.onRemoveExcluded(chip.id);
-                        break;
-                    }
-                }
-            }
-        }
-    } else if (selectedTab_ == 1) {
-        auto routeSw = [&](ToggleSwitch& sw) {
-            if (!inBody && mouseType != 2) sw.onMouseLeave();
-            else if (mouseType == 0) sw.onMouseMove(x, y);
-            else if (mouseType == 1 && inBody) sw.onMouseDown(x, y);
-            else if (mouseType == 2) sw.onMouseUp(x, y);
-        };
-        routeSw(launchSwitch_);
-        routeSw(pinDragSwitch_);
-        routeSw(instantSwitch_);
-    } else {
-        auto routeBtn = [&](ActionButton& btn) {
-            if (!inBody && mouseType != 2) btn.onMouseLeave();
-            else if (mouseType == 0) btn.onMouseMove(x, y);
-            else if (mouseType == 1 && inBody) btn.onMouseDown(x, y);
-            else if (mouseType == 2) btn.onMouseUp(x, y);
-        };
-        if (retryVisible_) routeBtn(retryBtn_);
-        routeBtn(saveBtnM_); routeBtn(confirmBtnM_); routeBtn(cancelBtnM_);
-        routeBtn(saveBtnA_); routeBtn(confirmBtnA_); routeBtn(cancelBtnA_);
-
-        // 「移除」文字按钮：在按钮行内且未处于确认态可点（调用外部 onCredRequestRemoval）
-        if (mouseType == 2 && inBody) {
-            if (machineSec_.removeBtnRect.right > machineSec_.removeBtnRect.left && hit(machineSec_.removeBtnRect, x, y)) {
-                if (callbacks.onCredRequestRemoval) callbacks.onCredRequestRemoval(0);
-            } else if (hit(aiSec_.removeBtnRect, x, y)) {
-                if (callbacks.onCredRequestRemoval) callbacks.onCredRequestRemoval(1);
-            }
-        }
+    } else if (selectedTab_ == 2) {
+        if (machineSec_.removeEnabled && contains(machineSec_.removeBtnRect, x, y)) return Link::removeMachine;
+        if (aiSec_.removeEnabled && contains(aiSec_.removeBtnRect, x, y)) return Link::removeAi;
     }
-    (void)nowSec;
+    return Link::none;
+}
+
+void SettingsView::onMouse(int mouseType, float x, float y, int wheelDelta, double /*nowSec*/) {
+    const bool inBody = insideBody(x, y);
+    if (mouseType == 3) {
+        if (inBody) {
+            const float topInset = selectedTab_ == 1 ? 6.0f : 4.0f;
+            const float viewH = std::max(1.0f, bodyBottom_ - bodyTop_ - topInset);
+            const float maxScroll = std::max(0.0f, contentHeight_ - viewH);
+            scrollY_ = std::clamp(scrollY_ - static_cast<float>(wheelDelta) * (36.0f / 120.0f), 0.0f, maxScroll);
+        }
+        return;
+    }
+    const std::string* appId = nullptr;
+    const auto link = mouseType == 4 ? Link::none : linkAt(x, y, appId);
+    hoveredBack_ = link == Link::back;
+    hoveredRestore_ = link == Link::restore;
+    if (mouseType == 1) {
+        pressedLink_ = link;
+        if (appId) pressedApp_ = *appId;
+        else pressedApp_.clear();
+        tabs_.onMouseDown(x, y);
+    } else if (mouseType == 2) {
+        const auto pressed = pressedLink_;
+        pressedLink_ = Link::none;
+        if (tabs_.onMouseUp(x, y)) return;
+        if (pressed != Link::none && pressed == link) {
+            switch (link) {
+            case Link::back: if (callbacks.onBack) callbacks.onBack(); break;
+            case Link::restore: if (callbacks.onRestoreDefaults) callbacks.onRestoreDefaults(); break;
+            case Link::removeApp:
+                if (pressedApp_ == *appId && callbacks.onRemoveExcluded) callbacks.onRemoveExcluded(*appId);
+                break;
+            case Link::removeMachine:
+            case Link::removeAi:
+                if (callbacks.onCredRequestRemoval) callbacks.onCredRequestRemoval(link == Link::removeMachine ? 0 : 1);
+                break;
+            default: break;
+            }
+            return;
+        }
+    } else if (mouseType == 0) tabs_.onMouseMove(x, y);
+    else if (mouseType == 4) tabs_.onMouseLeave();
+
+    // 松开时也要通知划出正文或刚隐藏的按钮，结束按压态，但不能命中裁剪区以外的控件。
+    auto route = [&](auto& button) {
+        if (mouseType == 2) button.onMouseUp(inBody ? x : -1.0f, y);
+        else if (!inBody || mouseType == 4) button.onMouseLeave();
+        else if (mouseType == 0) button.onMouseMove(x, y);
+        else if (mouseType == 1) button.onMouseDown(x, y);
+    };
+    if (selectedTab_ == 0) {
+        for (auto& btn : recorderBtns_) route(btn);
+        route(orbSwitch_);
+        route(addAppBtn_);
+    } else if (selectedTab_ == 1) {
+        route(launchSwitch_);
+        route(pinDragSwitch_);
+        route(instantSwitch_);
+    } else {
+        for (auto* btn : {&retryBtn_, &saveBtnM_, &confirmBtnM_, &cancelBtnM_, &saveBtnA_, &confirmBtnA_, &cancelBtnA_}) route(*btn);
+    }
 }
 
 } // namespace dandan

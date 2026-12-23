@@ -4,6 +4,7 @@
 #define NOMINMAX
 #endif
 #include <shellapi.h>
+#include <shellscalingapi.h>
 #include <dwmapi.h>
 #include <richedit.h>
 #include <shlobj.h>
@@ -15,8 +16,7 @@ namespace dandan {
 
 namespace {
 
-constexpr wchar_t kSingleInstanceMutex[] = L"Local\\DandanTranslator.SingleInstanceMutex";
-constexpr UINT kIdsBase = 0x4451; // 与 capture.cpp 中 HotKeyController::kIds 一致
+constexpr int kPassiveEscapeId = 0x4454;
 
 std::wstring exeDirectoryPath() {
     wchar_t buf[MAX_PATH * 2]{};
@@ -49,7 +49,6 @@ std::wstring hotkeyActionTitle(HotKeyAction a) {
     return L"";
 }
 
-void showTransientNoticeForOrb() {}
 // 收集当前桌面可见有标题窗口的进程候选（供「添加应用」菜单选择）
 void collectVisibleProcessCandidates(std::vector<std::wstring>& exePathsOut) {
     struct Ctx { std::vector<std::wstring>* list; };
@@ -86,6 +85,7 @@ AppController::AppController() {
 
 AppController::~AppController() {
     // 先取消一切异步回调与窗口，再让子对象析构
+    releasePassiveEscape();
     cancelPendingWork();
     if (screenshot_) screenshot_->cancel();
     if (orb_) orb_->stop();
@@ -93,8 +93,10 @@ AppController::~AppController() {
     if (trayData_.hIcon) { DestroyIcon(trayData_.hIcon); trayData_.hIcon = nullptr; }
 }
 
-bool AppController::initialize(HINSTANCE inst) {
+bool AppController::initialize(HINSTANCE inst, bool offline) {
     inst_ = inst;
+    offline_ = offline;
+    taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     exeDir_ = exeDirectoryPath();
 
     // 词库与品牌图定位（优先 exe 同目录便携布局；开发构建回退仓库路径）
@@ -113,7 +115,6 @@ bool AppController::initialize(HINSTANCE inst) {
         }
     }
 
-    settings_.load();
     measureCanvas_ = std::make_unique<Canvas>();
 
     if (!window_.create(inst)) return false;
@@ -123,21 +124,13 @@ bool AppController::initialize(HINSTANCE inst) {
     settingsView_.setBrandImagePath(brandPath_);
     session_ = Session::create("");
 
-    // 先加载本地凭据（Credential Manager 本地毫秒级读取）
-    std::string credErr;
-    credentialsReady_ = credStore_.load(credentials_, credErr);
-    credLoadError_ = utf8ToWide(credErr);
-    settingsView_.model.credsReady = credentialsReady_;
-    settingsView_.model.credsLoading = false;
-
-    // 组装窗口回调后创建网络客户端与采集模块（wireCallbacks 内展示设置状态时同步模型）
-    syncSettingsModelFromState();
+    loadCredentialsNow();
     wireCallbacks();
 
     // 主线程任务投递器：通过 PostMessage 把任意 lambda 安全投递到主线程消息循环执行
-    poster_ = [this](std::function<void()> fn) { postToMain(std::move(fn)); };
+    poster_ = [h = hwnd()](std::function<void()> fn) { postToMain(h, std::move(fn)); };
     MainThreadPoster poster = poster_;
-    http_ = std::make_unique<WinHttpClient>(poster_);
+    if (!offline_) http_ = std::make_unique<WinHttpClient>(poster_);
 
     // 热键初始化
     hotkeys_ = std::make_unique<HotKeyController>(window_.hwnd());
@@ -159,11 +152,11 @@ bool AppController::initialize(HINSTANCE inst) {
     addTrayIcon();
     refreshHotkeyStatusLabels();
     refreshUI(false);
+    if (!trayAdded_) presentPanel(PlacementKind::centerTop, true);
     return true;
 }
 
-void AppController::postToMain(std::function<void()> fn) {
-    HWND h = hwnd();
+void AppController::postToMain(HWND h, std::function<void()> fn) {
     if (!h || !fn) return;
     auto* heapFn = new std::function<void()>(std::move(fn));
     if (!PostMessageW(h, kMsgRunMainTask, 0, reinterpret_cast<LPARAM>(heapFn))) {
@@ -174,7 +167,7 @@ void AppController::postToMain(std::function<void()> fn) {
 void AppController::runMessageLoop() {
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        // 所有消息直接分发给对应 HWND（主窗口、RichEdit、密钥 Edit 或浮标窗口）
+        if (window_.preTranslate(msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -200,33 +193,73 @@ void AppController::wireCallbacks() {
     };
 
     window_.onSourceChanged = [this] { onSourceChanged(); };
+    window_.onSourceFocus = [this] {
+        mainView_.clearSelection();
+        window_.requestImmediateDraw();
+        if (compactExternal_) {
+            compactExternal_ = false;
+            refreshUI();
+        }
+    };
+    window_.onSaveService = [this](int service) { saveServiceCredentials(service); };
+    window_.tooltipAt = [this](float x, float y) {
+        return showingSettings_ ? std::wstring{} : mainView_.tooltipAt(x, y);
+    };
+    window_.handAt = [this](float x, float y) {
+        return !showingSettings_ && mainView_.handAt(x, y);
+    };
+    window_.onRequestClose = [this] { closePanel(); };
     window_.onCompositionChanged = [this] { onCompositionStateChanged(); };
     window_.onKeyDown = [this](uint32_t vk, bool ctrl, bool alt, bool shift) {
         return handleKeyDown(vk, ctrl, alt, shift);
     };
     window_.onMouse = [this](int type, float x, float y, int delta) {
         double now = motion::nowSeconds();
-        if (type == 4) { type = 0; x = -1000.0f; y = -1000.0f; } // WM_MOUSELEAVE 转为越界 move 清除悬停态
+        if (type == 5) type = 1; // Win32 的双击消息代替第二次按下
         if (showingSettings_) settingsView_.onMouse(type, x, y, delta, now);
         else mainView_.onMouse(type, x, y, delta, now);
-        // 悬停/点击控件后给足弹簧/颜色过渡动画帧
-        window_.requestRepaint(0.32);
-        window_.requestImmediateDraw();
-        syncChildLayoutNow();
+        window_.requestRepaint(type == 0 || type == 4 ? 0.0 : 0.32);
+        // 纯悬停移动不改变输入框位置（onDrawOverlay 内已按布局同步子窗口），只在按下/抬起/滚轮等交互时主动同步
+        if (type != 0 && type != 4) syncChildLayoutNow();
     };
 
     window_.onTimer = [this](UINT_PTR id) {
-        if (id == kTimerInstantLookup) {
+        if (id == kTimerTrayRetry) {
+            addTrayIcon();
+        } else if (id == kTimerInstantLookup) {
             KillTimer(hwnd(), kTimerInstantLookup);
             runInstantLookup();
+        } else if (id == kTimerOcr) {
+            // KillTimer 不移除已入队的 WM_TIMER，不能让上一轮计时器中止新截图。
+            if (ocrDeadline_ && GetTickCount64() >= ocrDeadline_) {
+                screenshot_->cancel();
+                applyOcrOutcome(ScreenshotOcrController::Status::timeout);
+            }
         } else if (id == kTimerFocusCheck) {
-            if (suppressAutoClose_ || isPinned_ || !window_.isVisible() || window_.isClosingAnimation()) return;
+            if (!window_.isVisible() || window_.isClosingAnimation()) return;
             HWND fg = GetForegroundWindow();
             if (!fg) return;
             DWORD pid = 0;
             GetWindowThreadProcessId(fg, &pid);
-            if (pid != GetCurrentProcessId()) {
+            if (fg != passiveSource_ || pid == GetCurrentProcessId()) {
+                // 即使置顶或识别中也不能继续占用其他窗口的 Esc。
+                setPassiveSource(nullptr);
+            }
+            if (captureInProgress_ || suppressAutoClose_ || isPinned_ || pid == GetCurrentProcessId()) return;
+            if (!passiveSource_) {
                 closePanel();
+            } else {
+                // 未启用划词浮标时没有鼠标钩子，保留快捷键划词和截图的外部点击检查。
+                bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                if (down && !prevLeftDown_) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    HWND hit = WindowFromPoint(pt);
+                    DWORD hitPid = 0;
+                    if (hit) GetWindowThreadProcessId(hit, &hitPid);
+                    if (!hit || hitPid != GetCurrentProcessId()) closePanel();
+                }
+                prevLeftDown_ = down;
             }
         }
     };
@@ -247,12 +280,44 @@ void AppController::wireCallbacks() {
     };
 
     window_.onCloseAnimationDone = [this] {
+        setPassiveSource(nullptr);
         stopFocusTimerIfNeeded();
         KillTimer(hwnd(), kTimerInstantLookup);
     };
 
-    window_.onUnhandledMessage = [this](UINT msg, WPARAM, LPARAM lParam) -> bool {
+    window_.onUnhandledMessage = [this](UINT msg, WPARAM wParam, LPARAM lParam) -> bool {
+        if (msg == kMsgShowExisting) {
+            if (!captureInProgress_) {
+                invalidateSelection();
+                if (showingSettings_) backToTranslate();
+                presentPanel(PlacementKind::centerTop, true);
+                if (GetForegroundWindow() != hwnd() && !window_.isClosingAnimation()) {
+                    DWORD foregroundPid = 0;
+                    GetWindowThreadProcessId(GetForegroundWindow(), &foregroundPid);
+                    if (foregroundPid != GetCurrentProcessId()) setPassiveSource(GetForegroundWindow());
+                }
+            }
+            return true;
+        }
+        if (taskbarCreated_ && msg == taskbarCreated_) {
+            trayAdded_ = false;
+            addTrayIcon();
+            return true;
+        }
+        if (msg == WM_ACTIVATEAPP && !wParam && recordingAction_) {
+            stopRecording(false);
+            refreshUI(false);
+        }
+        if (msg == WM_ACTIVATEAPP && wParam && passiveSource_) {
+            // 点击面板或原生输入框后立即恢复本地按键路由（包括输入法组字）。
+            setPassiveSource(nullptr);
+        }
+        if (msg == kDandanMsgOutsideClick) {
+            if (passiveSource_ && !captureInProgress_ && !isPinned_ && !suppressAutoClose_ && !window_.isClosingAnimation()) closePanel();
+            return true;
+        }
         if (msg == kDandanMsgOrbPrecheck) {
+            if (captureInProgress_) return true;
             // 鼠标划词浮标预检已由 SelectionOrbController 内部处理（消息同时会传给它的 handleAppMessage）
             return orb_ ? orb_->handleAppMessage(msg, 0, lParam) : false;
         }
@@ -267,17 +332,7 @@ void AppController::wireCallbacks() {
         }
         if (orb_ && orb_->handleAppMessage(msg, 0, lParam)) return true;
         if (msg == kDandanMsgOrbClicked) {
-            // 用户点击了 28x28 划词浮标：复核选区后提交翻译
-            orb_->confirmOrbSelection([this](CaptureOutcome outcome) {
-                if (outcome.status == CaptureOutcome::Status::ok) {
-                    acceptExternalText(outcome.text, !settings_.privacyNoticeShown());
-                    POINT pt{}; GetCursorPos(&pt);
-                    (void)pt;
-                    presentPanel(PlacementKind::nearPoint, false);
-                } else {
-                    showTransientNoticeForOrb();
-                }
-            });
+            if (!captureInProgress_) requestSelection(true);
             return true;
         }
         return false;
@@ -290,12 +345,7 @@ void AppController::wireCallbacks() {
     mainView_.callbacks.onTriggerOcr = [this] { triggerScreenshotOcr(); };
     mainView_.callbacks.onOpenSettings = [this] { showSettings(0); };
     mainView_.callbacks.onOpenShortcutSettings = [this] { showSettings(0); };
-    mainView_.callbacks.onQuit = [this] {
-        // 退出整个进程并清空内存历史
-        removeTrayIcon();
-        DestroyWindow(hwnd());
-        PostQuitMessage(0);
-    };
+    mainView_.callbacks.onQuit = [this] { quitApp(); };
     mainView_.callbacks.onFlipDirection = [this] { flipDirection(); };
     mainView_.callbacks.onMergeLines = [this] { mergeSourceLines(); };
     mainView_.callbacks.onClearSource = [this] { clearSource(); };
@@ -303,48 +353,39 @@ void AppController::wireCallbacks() {
     mainView_.callbacks.onQwenTranslate = [this] { translateQwen(); };
     mainView_.callbacks.onStatusAction = [this] { handleStatusAction(); };
 
-    // 结果复制回调（把复制结果回传给对应栏「已复制」状态）
-    mainView_.model.primary = session_.primary;
+    mainView_.callbacks.onCopy = [this](const std::wstring& text) {
+        bool ok = writeClipboardText(text);
+        window_.requestRepaint(1.6);
+        return ok;
+    };
     // Settings 回调
     settingsView_.callbacks.onBack = [this] { backToTranslate(); };
     settingsView_.callbacks.onSelectTab = [this](size_t tab) { selectSettingsTab(tab); };
     settingsView_.callbacks.onRecorderClick = [this](HotKeyAction a) {
-        if (recordingAction_ == a) stopRecording(false);
-        else beginRecording(a);
+        if (recordingAction_ == a) {
+            stopRecording(false);
+            refreshUI(false);
+        } else beginRecording(a);
     };
     settingsView_.callbacks.onRestoreDefaults = [this] {
         stopRecording(false);
-        bool ok = hotkeys_->restoreDefaults();
-        if (ok) {
-            for (int i = 0; i < 3; ++i) {
-                HotKeyAction a = static_cast<HotKeyAction>(i);
-                settings_.setHotkey(a, hotkeys_->current(a));
-                hotkeyConflict_[i] = false;
-            }
-            recordConflictMessage_.clear();
-        } else {
-            recordConflictMessage_ = L"默认快捷键已被占用，保留原键";
-        }
-        refreshHotkeyStatusLabels();
-        refreshUI(false);
+        finishHotkeyChange(hotkeys_->restoreDefaults(), L"默认快捷键已被占用，保留原键");
     };
     settingsView_.callbacks.onAddAppClick = [this] { showAddExcludedMenu(); };
     settingsView_.callbacks.onRemoveExcluded = [this](std::string id) {
-        settings_.removeExcluded(id);
+        reportSave(settings_.removeExcluded(id));
         orb_->refreshExclusions(settings_);
-        syncSettingsModelFromState();
         refreshUI(false);
     };
     settingsView_.callbacks.onToggleFloatingOrb = [this](bool on) {
-        settings_.setFloatingOrbEnabled(on);
-        orb_->setEnabled(on, settings_);
-        syncSettingsModelFromState();
+        reportSave(settings_.setFloatingOrbEnabled(on));
+        orb_->setEnabled(settings_.floatingOrbEnabled(), settings_);
         refreshUI(false);
     };
     settingsView_.callbacks.onToggleLaunch = [this](bool on) {
         std::wstring err;
         if (!loginItem_.setEnabled(on, err)) {
-            settingsView_.model.loginError = L"设置失败";
+            settingsView_.model.loginError = err;
         } else {
             settingsView_.model.loginError.clear();
         }
@@ -352,23 +393,22 @@ void AppController::wireCallbacks() {
         refreshUI(false);
     };
     settingsView_.callbacks.onTogglePinOnDrag = [this](bool on) {
-        settings_.setPinOnDrag(on);
-        syncSettingsModelFromState();
+        reportSave(settings_.setPinOnDrag(on));
         refreshUI(false);
     };
     settingsView_.callbacks.onToggleInstantDict = [this](bool on) {
-        settings_.setInstantDict(on);
-        if (on) scheduleInstantLookup(); else { KillTimer(hwnd(), kTimerInstantLookup); }
-        syncSettingsModelFromState();
+        reportSave(settings_.setInstantDict(on));
+        if (settings_.instantDict()) scheduleInstantLookup(); else KillTimer(hwnd(), kTimerInstantLookup);
         refreshUI(false);
     };
 
     settingsView_.callbacks.onCredRetryLoad = [this] {
         settingsView_.model.credsLoading = true;
-        settingsView_.model.credsLoadMessage = L"正在读取钥匙串…";
+        settingsView_.model.credsLoadMessage = L"正在读取本机凭据…";
         settingsView_.model.credsLoadIsError = false;
         refreshUI(false);
         loadCredentialsNow();
+        refreshUI(false);
     };
     settingsView_.callbacks.onCredSave = [this](int s) { saveServiceCredentials(s); };
     settingsView_.callbacks.onCredRequestRemoval = [this](int s) { credRequestRemoval(s); };
@@ -378,19 +418,6 @@ void AppController::wireCallbacks() {
 
 // ---------------- 浮窗定位、显示与 Pin ----------------
 
-bool AppController::monitorWorkRectNearCursor(RECT& outWork, UINT& outDpi) const {
-    POINT pt{};
-    GetCursorPos(&pt);
-    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{sizeof(MONITORINFO)};
-    if (!GetMonitorInfoW(mon, &mi)) return false;
-    outWork = mi.rcWork;
-    outDpi = 96;
-    // 用目标显示器所在 DPI（Win10 1607+ GetDpiForMonitor 不一定准确，用窗口 DPI 近似）
-    if (hwnd()) outDpi = GetDpiForWindow(hwnd());
-    return true;
-}
-
 float AppController::currentMaxPanelHeightDip() const {
     HMONITOR mon = MonitorFromWindow(hwnd(), MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{sizeof(MONITORINFO)};
@@ -399,55 +426,55 @@ float AppController::currentMaxPanelHeightDip() const {
     return std::floor(workHDip * 0.78f);
 }
 
-void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool keepPositionIfPinned) {
-    window_.cancelCloseAnimation(); // 若正在退场立即召回并归位
-
-    float prevPrefH = showingSettings_ ? settingsHeightDip_ : translationHeightDip_;
-
-    // 先在当前显示器与目标高度下定位
-    RECT work{};
-    UINT dpi = GetDpiForWindow(hwnd());
-    HMONITOR mon = MonitorFromWindow(hwnd(), MONITOR_DEFAULTTONEAREST);
-    if (kind != PlacementKind::centerTop || !window_.isVisible()) {
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        if (kind == PlacementKind::trayBelow && trayData_.hWnd == nullptr) mon = MonitorFromWindow(hwnd(), MONITOR_DEFAULTTONEAREST);
+void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, const RECT* restore) {
+    const bool alreadyVisible = window_.isVisible() && !window_.isClosingAnimation();
+    RECT current{};
+    if (isPinned_ && !restore) {
+        if (alreadyVisible) {
+            GetWindowRect(hwnd(), &current);
+            restore = &current;
+        } else if (hadWindowBeforeCapture_) {
+            restore = &rectBeforeCapture_;
+        }
     }
+    setPassiveSource(activateAndFocus ? nullptr : GetForegroundWindow());
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR mon = restore ? MonitorFromRect(restore, MONITOR_DEFAULTTONEAREST)
+                           : MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{sizeof(MONITORINFO)};
-    GetMonitorInfoW(mon, &mi);
-    work = mi.rcWork;
-    float scale = static_cast<float>(dpi) / 96.0f;
-
-    float widthDip = 420.0f;
-    float maxHeightDip = std::floor((work.bottom - work.top) / scale * 0.78f);
-    // 离屏测量精确首选高度
-    float targetDip = prevPrefH;
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    RECT work = mi.rcWork;
+    UINT dpi = 96, dpiY = 96;
+    if (FAILED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpi, &dpiY))) dpi = GetDpiForWindow(hwnd());
+    const float scale = dpi / 96.0f;
+    const float widthDip = 420.0f;
+    const float maxHeightDip = std::floor((work.bottom - work.top) / scale * 0.78f);
+    mainView_.setPanelMaxHeight(maxHeightDip);
+    float targetDip = settingsHeightDip_;
     if (!showingSettings_) {
-        mainView_.model.sourceText = window_.sourceTextWide();
+        if (!ocrDeadline_) mainView_.model.sourceText = window_.sourceTextWide();
         targetDip = mainView_.layout(*measureCanvas_, motion::nowSeconds());
     }
-    targetDip = std::min(std::max(220.0f, std::ceil(targetDip)), maxHeightDip);
+    targetDip = std::min(std::ceil(targetDip), maxHeightDip);
     int widthPx = static_cast<int>(std::round(widthDip * scale));
     int heightPx = static_cast<int>(std::round(targetDip * scale));
 
-    RECT curWin{};
-    GetWindowRect(hwnd(), &curWin);
-    bool alreadyVisible = window_.isVisible() && !window_.isClosingAnimation();
 
     int xPx = 0, yPx = 0;
     float screenMarginDip = 8.0f;
     int marginPx = static_cast<int>(std::round(screenMarginDip * scale));
 
-    if (kind == PlacementKind::trayBelow) {
+    if (restore) {
+        xPx = restore->left;
+        yPx = restore->top;
+    } else if (kind == PlacementKind::trayBelow) {
         // 托盘图标精确矩形（Shell_NotifyIconGetRect），Windows 任务栏在底部时浮窗弹在图标上方留 6 DIP
         NOTIFYICONIDENTIFIER nii{sizeof(NOTIFYICONIDENTIFIER)};
         nii.hWnd = trayData_.hWnd;
         nii.uID = trayData_.uID;
         RECT iconRect{};
         bool gotRect = (Shell_NotifyIconGetRect(&nii, &iconRect) == S_OK);
-        POINT cursor{};
-        GetCursorPos(&cursor);
         if (!gotRect) iconRect = RECT{cursor.x - 10, cursor.y - 20, cursor.x + 10, cursor.y + 2};
 
         int gapPx = static_cast<int>(std::round(6.0 * scale));
@@ -465,8 +492,6 @@ void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool
         // Mac topY = maxY - topOffset（Mac y 向上 maxY 为屏幕顶），映射到 Windows 顶边 = work.top + topOffset：
         yPx = static_cast<int>(work.top + topOffsetDip * scale);
     } else { // nearPoint：光标右下 12 DIP 就近弹出，靠边翻转
-        POINT cursor{};
-        GetCursorPos(&cursor);
         int gap = static_cast<int>(std::round(12.0 * scale));
         xPx = cursor.x + gap;
         if (xPx + widthPx > work.right - marginPx) xPx = cursor.x - widthPx - gap;
@@ -485,11 +510,7 @@ void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool
     int maxY = std::max(minY, static_cast<int>(work.bottom) - heightPx - marginPx);
     yPx = std::min(std::max(yPx, minY), maxY);
 
-    if (keepPositionIfPinned && isPinned_ && alreadyVisible) {
-        // 已置顶时只在原位更新内容
-        targetDip = std::min(targetDip, static_cast<float>(maxHeightDip));
-        window_.present(kind, curWin.left, curWin.top, static_cast<int>(std::round(targetDip * scale)), false);
-    } else if (alreadyVisible) {
+    if (alreadyVisible) {
         // 窗口已显示时不重播进场动画，只按规则移动位置与高度
         translationHeightDip_ = targetDip;
         window_.applyRectPx(xPx, yPx, widthPx, heightPx, false);
@@ -500,7 +521,7 @@ void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool
         }
     } else {
         translationHeightDip_ = targetDip;
-        window_.present(kind, xPx, yPx, heightPx, activateAndFocus);
+        window_.present(kind, xPx, yPx, widthPx, heightPx, activateAndFocus);
     }
 
     startFocusTimerIfNeeded();
@@ -508,6 +529,13 @@ void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool
 }
 
 void AppController::closePanel() {
+    invalidateSelection();
+    if (recordingAction_) stopRecording(false);
+    releasePassiveEscape(); // 不等退场动画结束，下一次 Esc 已属于来源应用
+    if (captureInProgress_) {
+        abandonCapture();
+        refreshUI(false);
+    }
     KillTimer(hwnd(), kTimerInstantLookup);
     window_.closeAnimated(false);
     stopFocusTimerIfNeeded();
@@ -521,22 +549,69 @@ void AppController::togglePin(bool /*fromShortcut*/) {
     window_.requestRepaint(0.3);
 }
 
+void CALLBACK AppController::foregroundChanged(HWINEVENTHOOK hook, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    // OUTOFCONTEXT 在安装线程派发。以当前前台为准，忽略已过期的窗口切换事件。
+    auto* self = passiveOwner_;
+    if (self && self->foregroundHook_ == hook && GetForegroundWindow() != self->passiveSource_)
+        self->releasePassiveEscape();
+}
+
+void AppController::releasePassiveEscape() {
+    if (passiveEscapeRegistered_) {
+        UnregisterHotKey(hwnd(), kPassiveEscapeId);
+        passiveEscapeRegistered_ = false;
+    }
+    if (foregroundHook_) {
+        passiveOwner_ = nullptr;
+        UnhookWinEvent(foregroundHook_);
+        foregroundHook_ = nullptr;
+    }
+}
+
+void AppController::setPassiveSource(HWND source) {
+    if (source && GetWindowThreadProcessId(source, nullptr) == GetCurrentThreadId()) source = nullptr;
+    if (!source && !passiveSource_) return;
+    passiveSource_ = source;
+    // 非激活展示时 WM_KEYDOWN 仍发往来源应用；仅在此期间接管无修饰键的 Esc。
+    if (!source) {
+        releasePassiveEscape();
+    } else if (!passiveEscapeRegistered_) {
+        foregroundHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                                          nullptr, foregroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
+        if (foregroundHook_) {
+            passiveOwner_ = this;
+            passiveEscapeRegistered_ = RegisterHotKey(hwnd(), kPassiveEscapeId, MOD_NOREPEAT, VK_ESCAPE) != FALSE;
+            if (!passiveEscapeRegistered_) releasePassiveEscape();
+        }
+    }
+    prevLeftDown_ = source && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    // SW_SHOWNOACTIVATE 保留原来的层级，浏览器最大化时会完全挡住浮窗。
+    // 每次取词都重新抬高；进入面板或收起后只保留用户选择的置顶状态。
+    applyPinStyle();
+}
+
 void AppController::applyPinStyle() {
     if (!hwnd()) return;
-    SetWindowPos(hwnd(), isPinned_ ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+    SetWindowPos(hwnd(), (isPinned_ || passiveSource_) ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 void AppController::updatePanelHeightAnimated(float preferredDip, bool animate) {
     if (!window_.isVisible() || window_.isClosingAnimation()) return;
     float maxDip = currentMaxPanelHeightDip();
-    float hDip = std::min(std::max(220.0f, preferredDip), maxDip);
+    float hDip = std::min(std::ceil(preferredDip), maxDip);
     RECT wr{};
     GetWindowRect(hwnd(), &wr);
     int hPx = static_cast<int>(std::round(hDip * window_.dpiScale()));
     int wPx = static_cast<int>(std::round(420.0f * window_.dpiScale()));
     if (std::abs((wr.bottom - wr.top) - hPx) > 1) {
-        window_.applyRectPx(wr.left, wr.top, wPx, hPx, animate);
+        MONITORINFO mi{sizeof(MONITORINFO)};
+        int y = wr.top;
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd(), MONITOR_DEFAULTTONEAREST), &mi)) {
+            y = std::clamp(y, static_cast<int>(mi.rcWork.top),
+                           std::max<int>(mi.rcWork.top, mi.rcWork.bottom - hPx));
+        }
+        window_.applyRectPx(wr.left, y, wPx, hPx, animate);
     }
 }
 
@@ -549,6 +624,7 @@ void AppController::stopFocusTimerIfNeeded() {
 }
 
 void AppController::toggleTrayPanel() {
+    invalidateSelection();
     if (window_.isVisible() && !window_.isClosingAnimation()) {
         if (isPinned_) {
             window_.focusSource(true);
@@ -563,8 +639,14 @@ void AppController::toggleTrayPanel() {
 }
 
 void AppController::toggleHotkeyPanel() {
+    invalidateSelection();
     if (window_.isVisible() && !window_.isClosingAnimation()) {
-        if (isPinned_) {
+        if (passiveSource_ && GetForegroundWindow() != hwnd()) {
+            // 窗口以非激活方式弹出时，按唤起热键应先把焦点切进面板，而不是直接关掉
+            SetForegroundWindow(hwnd());
+            setPassiveSource(nullptr);
+            if (!showingSettings_) window_.focusSource(true);
+        } else if (isPinned_) {
             window_.focusSource(true);
             SetForegroundWindow(hwnd());
         } else {
@@ -579,6 +661,7 @@ void AppController::toggleHotkeyPanel() {
 // ---------------- 设置页切换 ----------------
 
 void AppController::showSettings(size_t tab) {
+    invalidateSelection();
     // 保存原文选区
     window_.getSourceSelection(session_.selStart, session_.selLen);
     KillTimer(hwnd(), kTimerInstantLookup);
@@ -586,13 +669,14 @@ void AppController::showSettings(size_t tab) {
 
     loadCredentialsNow();
     showingSettings_ = true;
+    window_.setSettingsMode(true);
     settingsView_.setTab(tab, false, motion::nowSeconds());
     syncSettingsModelFromState();
     refreshUI(false);
 
     // 更新到设置高度 460（带动画 180ms），页面切换由窗口内容切换完成
     float maxDip = currentMaxPanelHeightDip();
-    settingsHeightDip_ = std::min(settingsHeightDip_, maxDip);
+    settingsHeightDip_ = std::min(460.0f, maxDip);
     updatePanelHeightAnimated(settingsHeightDip_, window_.isVisible());
     window_.requestImmediateDraw();
     syncChildLayoutNow();
@@ -606,10 +690,16 @@ void AppController::showSettings(size_t tab) {
     }
 }
 
-void AppController::backToTranslate() {
+void AppController::leaveSettings() {
     if (!showingSettings_) return;
     stopRecording(false);
     showingSettings_ = false;
+    window_.setSettingsMode(false);
+}
+
+void AppController::backToTranslate() {
+    if (!showingSettings_) return;
+    leaveSettings();
     // 恢复原文与光标位置
     window_.setSourceText(utf8ToWide(session_.source), session_.selStart, session_.selLen);
     refreshUI(false);
@@ -628,7 +718,10 @@ void AppController::selectSettingsTab(size_t /*tab*/) {
 
 void AppController::syncSettingsModelFromState() {
     auto& m = settingsView_.model;
-    for (int i = 0; i < 3; ++i) m.hotkeys[i] = settings_.hotkey(static_cast<HotKeyAction>(i));
+    for (int i = 0; i < 3; ++i) {
+        auto action = static_cast<HotKeyAction>(i);
+        m.hotkeys[i] = hotkeys_ ? hotkeys_->current(action) : settings_.hotkey(action);
+    }
     m.recordingAction = recordingAction_;
     m.floatingOrbOn = settings_.floatingOrbEnabled();
     m.excludedApps = settings_.excludedApps();
@@ -636,6 +729,7 @@ void AppController::syncSettingsModelFromState() {
     m.pinOnDrag = settings_.pinOnDrag();
     m.instantDict = settings_.instantDict();
     m.credsReady = credentialsReady_;
+    m.offline = offline_;
     m.credsSaving = credsSaving_;
     m.savedCreds = credentials_;
     m.confirmRemoveMachine = confirmRemoveMachine_;
@@ -645,8 +739,8 @@ void AppController::syncSettingsModelFromState() {
     m.machineMsgError = machineMsgErr_;
     m.aiMsgError = aiMsgErr_;
     if (!credentialsReady_) {
-        m.credsLoadMessage = credLoadError_.empty() ? L"正在读取钥匙串…" : credLoadError_;
-        m.credsLoadIsError = !credLoadError_.empty();
+        m.credsLoadMessage = credLoadError_.empty() ? L"正在读取本机凭据…" : credLoadError_;
+        m.credsLoadIsError = !offline_ && !credLoadError_.empty();
     } else {
         m.credsLoadMessage = L"";
         m.credsLoadIsError = false;
@@ -666,6 +760,7 @@ void AppController::syncChildLayoutNow() {
 
 void AppController::refreshUI(bool animateHeight) {
     window_.setDarkMode(darkMode_);
+    window_.setContinuousRepaint(showingSettings_ ? recordingAction_.has_value() : (activeService_ != 0 || ocrDeadline_ != 0));
 
     if (!showingSettings_) {
         // 若 RichEdit 实际文本与 session 不一致（非组字态才强制同步），先同步文本
@@ -680,14 +775,20 @@ void AppController::refreshUI(bool animateHeight) {
         }
 
         MainViewModel& m = mainView_.model;
-        bool isRecognizing = isRecognizing_;
+        bool isRecognizing = ocrDeadline_ != 0;
         m.isRecognizing = isRecognizing;
+        m.compactExternal = compactExternal_ && !isRecognizing;
         m.sourcePlaceholder = isRecognizing ? L"正在识别截图文字…" : L"输入原文";
         m.primaryPlaceholder = isRecognizing ? L"" : L"↩ 翻译";
         m.sourceText = isRecognizing ? L"" : utf8ToWide(session_.source);
 
-        m.primary = session_.primary;
-        m.ai = session_.ai;
+        // 只在发布版本变化时复制长译文，输入、悬停和状态更新复用同一份内容。
+        auto publish = [isRecognizing](std::optional<Output>& dest, const std::optional<Output>& source) {
+            if (isRecognizing || !source) dest.reset();
+            else if (!dest || dest->publication != source->publication) dest = source;
+        };
+        publish(m.primary, session_.primary);
+        publish(m.ai, session_.ai);
         m.primaryCurrent = !isPrimaryStale();
         m.aiCurrent = (session_.ai && session_.ai->version == session_.version);
         m.aiVisible = !isRecognizing && (session_.ai.has_value() || activeService_ == 2);
@@ -696,28 +797,33 @@ void AppController::refreshUI(bool animateHeight) {
         m.directionLocked = session_.locked;
 
         m.isWorking = (activeService_ != 0) || isRecognizing;
-        m.pendingConfirmation = !isRecognizing && awaitingConfirmation();
+        m.pendingConfirmation = !offline_ && !isRecognizing && awaitingConfirmation() && (confirmAi_ || !canCopyPrimary());
+        m.confirmAi = confirmAi_;
         m.pinned = isPinned_;
         m.canGoBackHistory = !isRecognizing && history_.canGoBack();
         m.canGoForwardHistory = !isRecognizing && history_.canGoForward();
         m.shortcutHint = hotkeyConflict_[0] || hotkeyConflict_[1] || hotkeyConflict_[2]
                              ? L"快捷键冲突"
-                             : settings_.hotkey(HotKeyAction::toggleInput).displayName();
-        m.screenshotShortcutHint = settings_.hotkey(HotKeyAction::translateScreenshot).displayName();
+                             : hotkeys_->current(HotKeyAction::toggleInput).displayName();
+        m.screenshotShortcutHint = hotkeys_->current(HotKeyAction::translateScreenshot).displayName();
         m.shortcutConflict = (hotkeyConflict_[0] || hotkeyConflict_[1] || hotkeyConflict_[2]);
 
-        bool hasText = !isRecognizing && !trim(session_.source).empty();
         bool pending = m.pendingConfirmation;
         if (m.isWorking) {
-            m.statusText = isRecognizing ? captureStatus_ : (activeService_ == 2 ? L"AI 翻译中…" : L"翻译中…");
+            m.statusText = isRecognizing ? L"识别中…" : (activeService_ == 2 ? L"AI 翻译中…" : L"翻译中…");
             m.statusColorKind = 0;
             m.statusActionTitle = L"取消";
             m.statusActionVisible = true;
-        } else if (pending && recovery_ == RecoveryKind::None) {
-            m.statusText = statusMessage_.empty() ? L"首次使用" : statusMessage_;
+        } else if (readingSelection_) {
+            m.statusText = L"正在读取选区…";
             m.statusColorKind = 0;
-            m.statusActionTitle = L"继续翻译";
-            m.statusActionVisible = hasText;
+            m.statusActionTitle.clear();
+            m.statusActionVisible = false;
+        } else if (pending) {
+            m.statusText = statusMessage_;
+            m.statusColorKind = 2;
+            m.statusActionTitle.clear();
+            m.statusActionVisible = false;
         } else if (!statusMessage_.empty()) {
             m.statusText = statusMessage_;
             m.statusColorKind = (recovery_ == RecoveryKind::None) ? 1 : 2; // 无 recovery 用 error 红，有 recovery 用 warning 黄
@@ -744,9 +850,13 @@ void AppController::refreshUI(bool animateHeight) {
         }
 
         m.detailBannerIsWarning = pending;
-        m.detailBanner = isRecognizing ? L""
-                        : (pending ? L"划词和截图识别在本机完成，必要时将文字发送给阿里云机翻，不上传图片。确认后，后续划词和截图将自动翻译。"
-                                   : detailedError_);
+        m.detailBanner = isRecognizing ? L"" : detailedError_;
+        if (pending) {
+            if (!m.detailBanner.empty()) m.detailBanner += L"\n";
+            m.detailBanner += confirmAi_ ? L"本次文字将发送至阿里云 Qwen。" : L"仅文字发送至阿里云，截图留在本机。";
+            m.detailBanner += L"确认后，后续划词和截图将自动翻译。";
+        }
+        if (passiveSource_ && !passiveEscapeRegistered_) m.shortcutHint = L"Esc 不可用，点击窗口后可按 Esc";
 
         mainView_.setPanelMaxHeight(currentMaxPanelHeightDip());
         float prefH = mainView_.layout(*measureCanvas_, motion::nowSeconds());
@@ -797,6 +907,7 @@ void AppController::onSourceChanged() {
     recovery_ = RecoveryKind::None;
 
     // 全选替换外部文本视为手动输入：解除首次外部确认标记
+    compactExternal_ = false;
     bool wasFullSelect = (lastObservedSelLen_ > 0 &&
                           lastObservedSourceUtf16Len_ > 0 &&
                           lastObservedSelLen_ >= utf16Length(session_.source));
@@ -838,8 +949,6 @@ void AppController::onCompositionStateChanged() {
 
 void AppController::scheduleInstantLookup() {
     KillTimer(hwnd(), kTimerInstantLookup);
-    uint64_t tok = ++instantToken_;
-    (void)tok;
     if (awaitingConfirmation() || !settings_.instantDict() || isComposing_ || window_.isSourceComposing()) return;
     std::string term = trim(session_.source);
     if (session_.target != TargetLanguage::chinese || term.size() < 2 || !isCandidate(session_.source)) return;
@@ -871,7 +980,8 @@ void AppController::runInstantLookup() {
 
 void AppController::cancelPendingWork() {
     KillTimer(hwnd(), kTimerInstantLookup);
-    ++instantToken_;
+    invalidateSelection();
+    confirmAi_ = false;
     activeRequest_.reset(); // shared_ptr 释放触发 WinHttpRequest 取消
     ++activeRequestToken_;
     activeService_ = 0;
@@ -879,12 +989,9 @@ void AppController::cancelPendingWork() {
 
 void AppController::cancelTranslation() {
     if (captureInProgress_) {
-        ++captureToken_;
-        captureInProgress_ = false;
-        isRecognizing_ = false;
-        captureStatus_.clear();
-        if (screenshot_) screenshot_->cancel();
-        restoreAfterCaptureCancel(hadWindowBeforeCapture_);
+        screenshot_->cancel();
+        applyOcrOutcome(ScreenshotOcrController::Status::cancelled);
+        return;
     }
     cancelPendingWork();
     refreshUI();
@@ -896,11 +1003,19 @@ void AppController::translateMachineOnly() {
 }
 
 void AppController::translateService(int service, bool lookupFirst) {
-    if (isComposing_ || window_.isSourceComposing()) return;
+    if (captureInProgress_ || isComposing_ || window_.isSourceComposing()) return;
     std::string term = trim(session_.source);
     if (term.empty()) return;
     if (activeService_ == service) return; // 同一服务进行中不重复发送
-    if (awaitingConfirmation()) return;
+    if (service == 2 && awaitingConfirmation() && !offline_) {
+        if (canCopyPrimary()) {
+            confirmAi_ = true;
+            statusMessage_.clear();
+            detailedError_.clear();
+            refreshUI();
+        }
+        return;
+    }
 
     cancelPendingWork();
     uint64_t expectedVersion = session_.version;
@@ -932,6 +1047,16 @@ void AppController::translateService(int service, bool lookupFirst) {
         // notFound：继续走阿里云机翻
     }
 
+    // 离线查词无需授权；只有需要离开本机的文字才进入确认流程。
+    if (offline_) {
+        statusMessage_ = L"离线模式，未联网翻译";
+        refreshUI();
+        return;
+    }
+    if (awaitingConfirmation()) {
+        refreshUI();
+        return;
+    }
     // 2. 凭据校验
     bool hasCreds = (service == 1)
         ? (!trim(credentials_.alibabaAccessKeyID).empty() && !trim(credentials_.alibabaAccessKeySecret).empty())
@@ -1014,14 +1139,6 @@ void AppController::translateService(int service, bool lookupFirst) {
     activeRequest_ = std::move(handle);
 }
 
-void AppController::handleExternalFailure(const std::wstring& statusText, bool isRecoveryMachine) {
-    statusMessage_ = statusText;
-    detailedError_.clear();
-    recovery_ = isRecoveryMachine ? RecoveryKind::MachineOnly : RecoveryKind::None;
-    recoveryVersion_ = session_.version;
-    refreshUI();
-}
-
 // ---------------- 工具栏动作与历史 ----------------
 
 void AppController::flipDirection() {
@@ -1033,8 +1150,7 @@ void AppController::flipDirection() {
     window_.getSourceSelection(session_.selStart, session_.selLen);
     statusMessage_.clear();
     recovery_ = RecoveryKind::None;
-    if (awaitingConfirmation()) refreshUI();
-    else translatePrimary();
+    translatePrimary();
 }
 
 void AppController::mergeSourceLines() {
@@ -1051,11 +1167,11 @@ void AppController::mergeSourceLines() {
     session_.selLen = 0;
     statusMessage_.clear();
     recovery_ = RecoveryKind::None;
-    if (awaitingConfirmation()) refreshUI();
-    else translatePrimary();
+    translatePrimary();
 }
 
 void AppController::clearSource() {
+    compactExternal_ = false;
     cancelPendingWork();
     history_.beginEditing();
     session_ = Session::create("");
@@ -1076,6 +1192,7 @@ void AppController::moveHistory(bool forward) {
     if (!target.has_value()) return;
     cancelPendingWork();
     session_ = *target;
+    compactExternal_ = false;
     statusMessage_.clear();
     detailedError_.clear();
     recovery_ = RecoveryKind::None;
@@ -1094,11 +1211,16 @@ void AppController::handleStatusAction() {
         cancelTranslation();
         return;
     }
-    if (awaitingConfirmation() && recovery_ == RecoveryKind::None) {
+    if (mainView_.model.pendingConfirmation) {
         if (isComposing_ || window_.isSourceComposing() || trim(session_.source).empty()) return;
+        if (!settings_.setPrivacyNoticeShown(true)) {
+            statusMessage_ = L"设置保存失败，未发送";
+            detailedError_ = L"请检查设置目录是否可写，确认后再试。";
+            refreshUI(false);
+            return;
+        }
         session_.needsExternalConfirmation = false;
-        settings_.setPrivacyNoticeShown(true); // 后续划词与截图自动翻译
-        translatePrimary();
+        translateService(confirmAi_ ? 2 : 1, false);
         return;
     }
     switch (recovery_) {
@@ -1113,124 +1235,159 @@ void AppController::handleStatusAction() {
     }
 }
 
-bool AppController::writeClipboardText(const std::string& utf8) {
-    if (!window_.hwnd()) return false;
-    std::wstring w = utf8ToWide(utf8);
-    if (!OpenClipboard(window_.hwnd())) return false;
-    EmptyClipboard();
-    size_t bytes = (w.size() + 1) * sizeof(wchar_t);
-    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!hMem) { CloseClipboard(); return false; }
-    void* ptr = GlobalLock(hMem);
-    if (!ptr) { GlobalFree(hMem); CloseClipboard(); return false; }
-    memcpy(ptr, w.c_str(), bytes);
-    GlobalUnlock(hMem);
-    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
-        GlobalFree(hMem);
+bool AppController::writeClipboardText(const std::wstring& text) {
+    if (text.empty()) return false;
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!memory) return false;
+    void* dest = GlobalLock(memory);
+    if (!dest) { GlobalFree(memory); return false; }
+    memcpy(dest, text.c_str(), bytes);
+    GlobalUnlock(memory);
+    // 准备完成后才取得剪贴板所有权，避免分配失败先清空用户剪贴板。
+    bool ok = false;
+    if (OpenClipboard(hwnd())) {
+        ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory);
         CloseClipboard();
-        return false;
     }
-    CloseClipboard();
-    return true;
+    if (!ok) GlobalFree(memory);
+    return ok;
 }
 
 // ---------------- 划词与截图 OCR ----------------
 
-void AppController::triggerSelectionTranslation(bool showNoSelectionHintWhenHidden) {
-    (void)showNoSelectionHintWhenHidden;
-    captureSelectionAsync(poster_, [this](CaptureOutcome outcome) {
-        if (outcome.status == CaptureOutcome::Status::ok && !outcome.text.empty()) {
-            acceptExternalText(outcome.text, !settings_.privacyNoticeShown());
-            presentPanel(PlacementKind::nearPoint, false, true);
-        } else {
-            // 无选区或受保护：保留已有草稿与置顶内容，仅在浮窗已显示时给出轻提示「未检测到选区」，不主动弹新窗
-            cancelPendingWork();
-            statusMessage_ = L"未检测到选区";
-            detailedError_.clear();
-            recovery_ = RecoveryKind::None;
-            if (window_.isVisible()) refreshUI(false);
+void AppController::invalidateSelection() {
+    ++selectionGeneration_;
+    readingSelection_ = false;
+}
+
+void AppController::abandonCapture() {
+    screenshot_->cancel();
+    KillTimer(hwnd(), kTimerOcr);
+    ocrDeadline_ = 0;
+    captureInProgress_ = false;
+    hadWindowBeforeCapture_ = false;
+}
+
+void AppController::requestSelection(bool fromOrb) {
+    if (captureInProgress_) abandonCapture();
+    cancelPendingWork();
+    const uint64_t generation = selectionGeneration_;
+    readingSelection_ = true;
+    if (window_.isVisible()) refreshUI(false);
+    auto complete = [this, generation](CaptureOutcome outcome) {
+        finishSelection(generation, std::move(outcome));
+    };
+    if (fromOrb) orb_->confirmOrbSelection(std::move(complete));
+    else {
+        orb_->hideOrb();
+        captureSelectionAsync(poster_, std::move(complete));
+    }
+}
+
+void AppController::finishSelection(uint64_t generation, CaptureOutcome outcome) {
+    if (generation != selectionGeneration_) return;
+    readingSelection_ = false;
+    using Status = CaptureOutcome::Status;
+    if (outcome.status == Status::ok && !outcome.text.empty()) {
+        acceptExternalText(outcome.text);
+    } else {
+        // 读取失败保留当前草稿，绝不把预检缓存送到翻译接口。
+        leaveSettings();
+        switch (outcome.status) {
+        case Status::changed: statusMessage_ = L"选区已变化，请重新选择"; break;
+        case Status::timeout: statusMessage_ = L"读取超时，请重新选择"; break;
+        case Status::passwordProtected: statusMessage_ = L"无法读取受保护的选区"; break;
+        default: statusMessage_ = L"请先选中文字"; break;
         }
-    }, 3500);
+        detailedError_.clear();
+        recovery_ = RecoveryKind::None;
+        refreshUI(false);
+    }
+    presentPanel(PlacementKind::nearPoint, false);
 }
 
 void AppController::triggerScreenshotOcr() {
     if (captureInProgress_) return;
-    // 记录现场用于取消恢复
+    cancelPendingWork();
+    orb_->hideOrb();
+    settingsBeforeCapture_ = showingSettings_;
+    tabBeforeCapture_ = settingsView_.selectedTab();
     hadWindowBeforeCapture_ = window_.isVisible() && !window_.isClosingAnimation();
-    sessionBeforeCapture_ = session_;
     captureInProgress_ = true;
-    isRecognizing_ = true;
-    captureStatus_ = L"识别中…";
-    uint64_t tok = ++captureToken_;
+    if (hadWindowBeforeCapture_) GetWindowRect(hwnd(), &rectBeforeCapture_);
+    if (window_.isVisible()) window_.closeAnimated(true);
 
-    // 先隐藏浮窗避免遮挡截图
-    if (hadWindowBeforeCapture_) window_.closeAnimated(true);
-
-    suppressAutoClose_ = true;
-    bool started = screenshot_->start([this, tok](const std::string& textUtf8, bool cancelled, const std::string& errorCode) {
-        if (tok != captureToken_) return; // 已被新任务取代或取消
-        applyOcrOutcome(textUtf8, cancelled, errorCode);
-    });
-    if (!started) {
-        captureInProgress_ = false;
-        isRecognizing_ = false;
-        suppressAutoClose_ = false;
-        showTransientNoticeForOrb();
-        if (hadWindowBeforeCapture_) presentPanel(PlacementKind::centerTop, false, true);
-    }
-}
-
-void AppController::restoreAfterCaptureCancel(bool restoreOldWindow) {
-    suppressAutoClose_ = false;
-    isRecognizing_ = false;
-    captureStatus_.clear();
-    session_ = sessionBeforeCapture_;
-    statusMessage_.clear();
-    detailedError_.clear();
-    recovery_ = RecoveryKind::None;
-    if (restoreOldWindow && hadWindowBeforeCapture_) {
-        presentPanel(PlacementKind::centerTop, false, true);
-        window_.setSourceText(utf8ToWide(session_.source), session_.selStart, session_.selLen);
-        refreshUI(false);
-    }
-    hadWindowBeforeCapture_ = false;
-}
-
-void AppController::applyOcrOutcome(const std::string& textUtf8, bool cancelled, const std::string& errorCode) {
-    captureInProgress_ = false;
-    suppressAutoClose_ = false;
-    isRecognizing_ = false;
-    captureStatus_.clear();
-
-    if (cancelled) {
-        restoreAfterCaptureCancel(hadWindowBeforeCapture_);
-        refreshUI(false);
-        return;
-    }
-    if (trim(textUtf8).empty() || errorCode == "empty_text") {
-        // 未识别到文字：不发请求、不写历史，恢复原窗口与草稿并给轻提示
-        restoreAfterCaptureCancel(hadWindowBeforeCapture_);
-        statusMessage_ = L"未识别到文字";
-        detailedError_.clear();
-        recovery_ = RecoveryKind::None;
-        if (hadWindowBeforeCapture_) {
-            hadWindowBeforeCapture_ = false;
-            presentPanel(PlacementKind::centerTop, false, true);
+    using Status = ScreenshotOcrController::Status;
+    screenshot_->start([this] {
+        leaveSettings();
+        ocrDeadline_ = GetTickCount64() + kOcrTimeoutMs;
+        if (!SetTimer(hwnd(), kTimerOcr, kOcrTimeoutMs, nullptr)) {
+            screenshot_->cancel();
+            applyOcrOutcome(ScreenshotOcrController::Status::failed);
+            return;
         }
         refreshUI(false);
-        return;
-    }
-    hadWindowBeforeCapture_ = false;
-    acceptExternalText(textUtf8, !settings_.privacyNoticeShown());
-    presentPanel(PlacementKind::centerTop, false, true);
+        presentPanel(PlacementKind::centerTop, false);
+    }, [this](Status status, const std::string& text) {
+        // WM_TIMER 的优先级低于任务消息；先到消息队列的迟到结果也不得提交。
+        if (ocrDeadline_ && GetTickCount64() >= ocrDeadline_) status = Status::timeout;
+        applyOcrOutcome(status, text);
+    });
 }
 
-void AppController::acceptExternalText(const std::string& textUtf8, bool fromCaptureExplainPrivacy) {
-    (void)fromCaptureExplainPrivacy;
+void AppController::applyOcrOutcome(ScreenshotOcrController::Status status, const std::string& textUtf8) {
+    using Status = ScreenshotOcrController::Status;
+    KillTimer(hwnd(), kTimerOcr);
+    ocrDeadline_ = 0;
+    captureInProgress_ = false;
+    if (status == Status::success) {
+        hadWindowBeforeCapture_ = false;
+        acceptExternalText(textUtf8);
+        return;
+    } else if (status != Status::cancelled) {
+        leaveSettings();
+        detailedError_.clear();
+        recovery_ = RecoveryKind::None;
+        switch (status) {
+        case Status::captureFailed: statusMessage_ = L"屏幕截图失败"; break;
+        case Status::tooSmall: statusMessage_ = L"框选区域太小"; break;
+        case Status::tooLarge: statusMessage_ = L"截图过大，请缩小范围"; break;
+        case Status::noLanguage:
+            statusMessage_ = L"缺少 OCR 语言包";
+            detailedError_ = L"请在 Windows 设置 → 时间和语言 → 语言和区域中安装文字识别组件。";
+            break;
+        case Status::timeout: statusMessage_ = L"识别超时，请重试"; break;
+        case Status::empty: statusMessage_ = L"未识别到文字"; break;
+        default: statusMessage_ = L"系统文字识别失败"; break;
+        }
+    }
+    if (status == Status::cancelled && !hadWindowBeforeCapture_) {
+        if (window_.isVisible()) closePanel();
+        refreshUI(false);
+        return;
+    }
+    if (status == Status::cancelled && settingsBeforeCapture_) {
+        showingSettings_ = true;
+        window_.setSettingsMode(true);
+        settingsView_.setTab(tabBeforeCapture_, false, motion::nowSeconds());
+    }
+    refreshUI(false);
+    if (hadWindowBeforeCapture_) {
+        presentPanel(PlacementKind::centerTop, false, &rectBeforeCapture_);
+    } else if (!window_.isVisible()) {
+        presentPanel(PlacementKind::centerTop, false);
+    }
+    hadWindowBeforeCapture_ = false;
+}
+
+void AppController::acceptExternalText(const std::string& textUtf8) {
+    leaveSettings(); // 外部取词切回翻译页，但不把焦点从来源应用移走
     cancelPendingWork();
     history_.beginEditing();
     session_ = Session::create(textUtf8);
-    session_.needsExternalConfirmation = fromCaptureExplainPrivacy;
+    compactExternal_ = true;
+    session_.needsExternalConfirmation = !settings_.privacyNoticeShown();
     session_.selStart = utf16Length(textUtf8);
     session_.selLen = 0;
     window_.setSourceText(utf8ToWide(textUtf8), session_.selStart, 0);
@@ -1239,8 +1396,7 @@ void AppController::acceptExternalText(const std::string& textUtf8, bool fromCap
     statusMessage_.clear();
     detailedError_.clear();
     recovery_ = RecoveryKind::None;
-    if (awaitingConfirmation()) refreshUI();
-    else translatePrimary();
+    translatePrimary();
 }
 
 // ---------------- 键盘与快捷键录制 ----------------
@@ -1253,6 +1409,11 @@ bool AppController::handleKeyDown(uint32_t vk, bool ctrl, bool alt, bool shift) 
     if (isComposing_ || window_.isSourceComposing()) return false;
 
     if (vk == VK_ESCAPE) {
+        if (!showingSettings_ && confirmAi_) {
+            confirmAi_ = false;
+            refreshUI();
+            return true;
+        }
         if (showingSettings_) {
             backToTranslate();
             return true;
@@ -1265,6 +1426,7 @@ bool AppController::handleKeyDown(uint32_t vk, bool ctrl, bool alt, bool shift) 
         return true;
     }
 
+    if (captureInProgress_) return true;
     // 设置页不触发翻译快捷键（与源码一致）
     if (showingSettings_) return false;
 
@@ -1281,10 +1443,11 @@ bool AppController::handleKeyDown(uint32_t vk, bool ctrl, bool alt, bool shift) 
         if (vk == VK_OEM_4) { moveHistory(false); return true; } // Ctrl+[
         if (vk == VK_OEM_6) { moveHistory(true); return true; }  // Ctrl+]
         if (vk == 'C') {
+            if (mainView_.copySelection()) return true;
             size_t s = 0, l = 0;
             window_.getSourceSelection(s, l);
             if (l == 0 && canCopyPrimary()) {
-                bool ok = writeClipboardText(session_.primary->text);
+                bool ok = writeClipboardText(utf8ToWide(session_.primary->text));
                 mainView_.markPrimaryCopied(ok);
                 window_.requestRepaint(1.6);
                 return true;
@@ -1294,7 +1457,7 @@ bool AppController::handleKeyDown(uint32_t vk, bool ctrl, bool alt, bool shift) 
     }
     if (ctrl && shift && !alt && (vk == 'C')) {
         if (canCopyPrimary()) {
-            bool ok = writeClipboardText(session_.primary->text);
+            bool ok = writeClipboardText(utf8ToWide(session_.primary->text));
             mainView_.markPrimaryCopied(ok);
             window_.requestRepaint(1.6);
         }
@@ -1302,7 +1465,7 @@ bool AppController::handleKeyDown(uint32_t vk, bool ctrl, bool alt, bool shift) 
     }
     if (ctrl && alt && !shift && (vk == 'C')) {
         if (canCopyAi()) {
-            bool ok = writeClipboardText(session_.ai->text);
+            bool ok = writeClipboardText(utf8ToWide(session_.ai->text));
             mainView_.markAiCopied(ok);
             window_.requestRepaint(1.6);
         }
@@ -1357,7 +1520,7 @@ void AppController::applyRecordedShortcut(const HotKeyShortcut& sc, HotKeyAction
     int idx = static_cast<int>(target);
     // 检查应用内其他绑定重复（包括冲突中保留的偏好键）
     for (int i = 0; i < 3; ++i) {
-        if (i != idx && settings_.hotkey(static_cast<HotKeyAction>(i)) == sc) {
+        if (i != idx && hotkeys_->current(static_cast<HotKeyAction>(i)) == sc) {
             recordingAction_.reset();
             recordConflictMessage_ = L"与「" + hotkeyActionTitle(static_cast<HotKeyAction>(i)) + L"」冲突，保留原键";
             refreshHotkeyStatusLabels();
@@ -1372,17 +1535,35 @@ void AppController::applyRecordedShortcut(const HotKeyShortcut& sc, HotKeyAction
         refreshUI(false);
         return;
     }
-    bool ok = hotkeys_->apply(target, sc);
     recordingAction_.reset();
-    if (ok) {
-        settings_.setHotkey(target, sc);
-        hotkeyConflict_[idx] = false;
-        recordConflictMessage_.clear();
+    finishHotkeyChange(hotkeys_->apply(target, sc), L"已被占用，保留原键");
+}
+
+void AppController::reportSave(bool ok) {
+    settingsView_.model.saveError = ok ? L"" : L"设置未保存，请检查设置目录是否可写。";
+}
+
+void AppController::finishHotkeyChange(bool registered, const wchar_t* conflict) {
+    if (!registered) {
+        recordConflictMessage_ = conflict;
     } else {
-        // 录入新键失败时旧键仍有效，不把底栏长期标为「快捷键冲突」，仅在设置页提示保留原键
-        recordConflictMessage_ = L"已被占用，保留原键";
+        std::array<HotKeyShortcut, 3> previous{}, desired{};
+        std::array<bool, 3> active{};
+        for (int i = 0; i < 3; ++i) {
+            auto a = static_cast<HotKeyAction>(i);
+            previous[i] = settings_.hotkey(a);
+            desired[i] = hotkeys_->current(a);
+            active[i] = !hotkeyConflict_[i];
+        }
+        recordConflictMessage_.clear();
+        const bool saved = settings_.setHotkeys(desired);
+        reportSave(saved);
+        if (!saved && !hotkeys_->replaceAll(previous, active)) {
+            recordConflictMessage_ = L"旧快捷键已被占用，新绑定仅本次有效";
+        }
+        for (int i = 0; i < 3; ++i) hotkeyConflict_[i] = !hotkeys_->isRegistered(static_cast<HotKeyAction>(i));
+        updateTrayTooltip();
     }
-    refreshHotkeyStatusLabels();
     refreshUI(false);
 }
 
@@ -1405,10 +1586,21 @@ void AppController::refreshHotkeyStatusLabels() {
 }
 
 void AppController::handleGlobalHotKey(WPARAM hotKeyId) {
-    int idx = -1;
-    for (int i = 0; i < 3; ++i) if (static_cast<int>(hotKeyId) == static_cast<int>(kIdsBase) + i) idx = i;
-    if (idx < 0) return;
-    HotKeyAction action = static_cast<HotKeyAction>(idx);
+    if (captureInProgress_ && !ocrDeadline_) return; // 框选遮罩自行处理 Esc
+    if (hotKeyId == kPassiveEscapeId) {
+        if (!passiveEscapeRegistered_ || !window_.isVisible() || window_.isClosingAnimation()) return;
+        if (GetForegroundWindow() != passiveSource_) {
+            setPassiveSource(nullptr);
+            return;
+        }
+        // 来源窗口仍有焦点时，Esc 一次收起；进入面板后按原有逐层取消规则处理。
+        if (activeService_ != 0) cancelTranslation();
+        closePanel();
+        return;
+    }
+    auto binding = hotkeys_->actionForId(hotKeyId);
+    if (!binding) return;
+    HotKeyAction action = *binding;
 
     // 设置页录制期间按全局热键也作为录入组合（Windows 拦截了原 WM_KEYDOWN 只发 WM_HOTKEY）
     if (showingSettings_ && recordingAction_.has_value()) {
@@ -1421,7 +1613,7 @@ void AppController::handleGlobalHotKey(WPARAM hotKeyId) {
         toggleHotkeyPanel();
         break;
     case HotKeyAction::translateSelection:
-        triggerSelectionTranslation(false);
+        requestSelection(false);
         break;
     case HotKeyAction::translateScreenshot:
         triggerScreenshotOcr();
@@ -1432,6 +1624,12 @@ void AppController::handleGlobalHotKey(WPARAM hotKeyId) {
 // ---------------- 凭据服务页 ----------------
 
 void AppController::loadCredentialsNow() {
+    settingsView_.model.credsLoading = false;
+    if (offline_) {
+        credentialsReady_ = false;
+        credLoadError_ = L"离线模式下不读取或保存凭据";
+        return;
+    }
     std::string err;
     Credentials c;
     bool ok = credStore_.load(c, err);
@@ -1446,7 +1644,7 @@ void AppController::loadCredentialsNow() {
 }
 
 void AppController::saveServiceCredentials(int service) {
-    if (!credentialsReady_ || credsSaving_) return;
+    if (!credentialsReady_ || credsSaving_ || (service == 0 ? confirmRemoveMachine_ : confirmRemoveAi_)) return;
     Credentials next = credentials_;
     if (service == 0) {
         std::string id = wideToUtf8(window_.keyFieldText(0));
@@ -1489,7 +1687,12 @@ void AppController::persistCredentials(const Credentials& next, bool isMachine, 
         credentials_ = next;
         credentialsReady_ = true;
         // 清空输入框（不回填已存密钥）
-        window_.clearKeyFields();
+        if (isMachine) {
+            window_.setKeyFieldText(0, L"");
+            window_.setKeyFieldText(1, L"");
+        } else {
+            window_.setKeyFieldText(2, L"");
+        }
         if (isMachine) { machineMsg_ = removing ? L"已移除" : L"已保存"; machineMsgErr_ = false; }
         else { aiMsg_ = removing ? L"已移除" : L"已保存"; aiMsgErr_ = false; }
     } else {
@@ -1501,7 +1704,13 @@ void AppController::persistCredentials(const Credentials& next, bool isMachine, 
 
 void AppController::credRequestRemoval(int service) {
     if (!credentialsReady_ || credsSaving_) return;
-    if (service == 0) confirmRemoveMachine_ = true; else confirmRemoveAi_ = true;
+    if (service == 0) {
+        if (credentials_.alibabaAccessKeyID.empty() && credentials_.alibabaAccessKeySecret.empty()) return;
+        confirmRemoveMachine_ = true;
+    } else {
+        if (credentials_.qwenAPIKey.empty()) return;
+        confirmRemoveAi_ = true;
+    }
     refreshUI(false);
 }
 
@@ -1582,9 +1791,8 @@ void AppController::showAddExcludedMenu() {
 
     if (picked >= 1000 && picked - 1000 < menuCandidates_.size()) {
         const auto& chosen = menuCandidates_[picked - 1000];
-        settings_.addExcluded(chosen);
+        reportSave(settings_.addExcluded(chosen));
         orb_->refreshExclusions(settings_);
-        syncSettingsModelFromState();
         refreshUI(false);
     }
 }
@@ -1593,6 +1801,7 @@ void AppController::showAddExcludedMenu() {
 
 void AppController::addTrayIcon() {
     if (!hwnd() || trayAdded_) return;
+    if (trayData_.hIcon) DestroyIcon(trayData_.hIcon);
     trayData_ = NOTIFYICONDATAW{};
     trayData_.cbSize = sizeof(NOTIFYICONDATAW);
     trayData_.hWnd = hwnd();
@@ -1600,11 +1809,12 @@ void AppController::addTrayIcon() {
     trayData_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     trayData_.uCallbackMessage = kMsgTrayCallback;
 
-    HICON icon = static_cast<HICON>(LoadImageW(inst_, MAKEINTRESOURCEW(102), IMAGE_ICON,
+    trayData_.hIcon = static_cast<HICON>(LoadImageW(inst_, MAKEINTRESOURCEW(102), IMAGE_ICON,
                                                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
-    trayData_.hIcon = icon;
     updateTrayTooltip();
-    if (Shell_NotifyIconW(NIM_ADD, &trayData_)) trayAdded_ = true;
+    trayAdded_ = Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
+    if (trayAdded_) KillTimer(hwnd(), kTimerTrayRetry);
+    else SetTimer(hwnd(), kTimerTrayRetry, 3000, nullptr);
 }
 
 void AppController::removeTrayIcon() {
@@ -1615,9 +1825,9 @@ void AppController::removeTrayIcon() {
 
 void AppController::updateTrayTooltip() {
     if (!hwnd()) return;
-    std::wstring t = L"蛋蛋翻译 · " + settings_.hotkey(HotKeyAction::toggleInput).displayName()
-                   + L" 唤起 · " + settings_.hotkey(HotKeyAction::translateSelection).displayName()
-                   + L" 划词 · " + settings_.hotkey(HotKeyAction::translateScreenshot).displayName()
+    std::wstring t = L"蛋蛋翻译 · " + hotkeys_->current(HotKeyAction::toggleInput).displayName()
+                   + L" 唤起 · " + hotkeys_->current(HotKeyAction::translateSelection).displayName()
+                   + L" 划词 · " + hotkeys_->current(HotKeyAction::translateScreenshot).displayName()
                    + L" 截图";
     wcsncpy_s(trayData_.szTip, static_cast<rsize_t>(std::size(trayData_.szTip)), t.c_str(), _TRUNCATE);
     trayData_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;

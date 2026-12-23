@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include "../core/core.hpp"
@@ -90,15 +91,6 @@ struct TweenTrack {
 double pulseOpacity(double nowSec, double minAlpha, double maxAlpha);
 }
 
-// 富文本 run（start/length 均为 UTF-16 wstring 下标）
-struct TextRun {
-    size_t start = 0;
-    size_t length = 0;
-    float fontSize = 13.5f;
-    int weight = 400; // DWRITE_FONT_WEIGHT
-    Color color = Color::hex(0x111110);
-};
-
 // D2D/DWrite 画布封装：所有入参坐标与字号均为 DIP；setTarget 时传入物理 DPI（96/120/144...），内部矩阵统一乘 dpiScale
 class Canvas {
 public:
@@ -126,16 +118,16 @@ public:
     // 文本测量（返回 DIP 宽度/高度，lineSpacingExtra 与 Mac lineSpacing=4 对应）
     float measureTextWidth(const std::wstring& text, float fontSize, int weight = 400);
     float measureTextHeight(const std::wstring& text, float fontSize, int weight = 400, float maxWidthDip = 388.0f, bool wrap = true, float lineSpacingExtra = 4.0f);
-    float measureRichHeight(const std::wstring& text, const std::vector<TextRun>& runs, float defaultSize, float maxWidthDip = 388.0f, float lineSpacingExtra = 4.0f);
+    // 结果栏复用同一排版进行测量、绘制及选区命中；不在排版中持有设备相关资源。
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> createTextLayout(const std::wstring& text, float fontSize, float widthDip);
+    void drawRichLayout(IDWriteTextLayout* layout, D2D1_POINT_2F origin, Color color,
+                        std::span<const DWRITE_TEXT_RANGE> ranges, Color rangeColor);
 
     void drawText(const std::wstring& text, const D2D1_RECT_F& boxDip, float fontSize, Color c,
                   int weight = 400, bool wrap = true,
                   DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                   float lineSpacingExtra = 4.0f, bool trimTail = false);
-    void drawRichText(const std::wstring& text, const std::vector<TextRun>& runs,
-                      const D2D1_RECT_F& boxDip, float defaultSize, Color defaultColor,
-                      float lineSpacingExtra = 4.0f);
 
     void pushClip(const D2D1_RECT_F& rectDip);
     void popClip();
@@ -149,7 +141,8 @@ private:
     struct StackItem { D2D1_MATRIX_3X2_F m; };
     std::vector<D2D1_MATRIX_3X2_F> transformStack_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> solidBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> iconBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> rangeBrush_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> roundStroke_;
 };
 
 // ---------- 基础控件（纯状态+几何+绘制+鼠标处理，回调 std::function） ----------
@@ -186,7 +179,7 @@ public:
     bool recording = false; // 快捷键录制呼吸态
     std::function<void()> onClick;
 
-    float preferredWidth(Canvas& c) const; // ceil(文本宽)+22
+    float preferredWidth(Canvas& c); // ceil(文本宽)+22
     void draw(Canvas& c, const Theme& theme, double nowSec);
     bool hitTest(float x, float y) const;
     void onMouseMove(float x, float y);
@@ -197,6 +190,12 @@ public:
 private:
     bool hovered_ = false, pressed_ = false;
     motion::SpringTrack scaleTrack_{1, 1};
+    void prepareTitle(Canvas& c);
+    std::wstring measuredTitle_;
+    bool measuredPrimary_ = false;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> titleLayout_;
+    DWRITE_TEXT_METRICS titleMetrics_{};
+    DWRITE_TEXT_RANGE shortcutRange_{};
 };
 
 class PillButton { // 方向胶囊
@@ -260,7 +259,7 @@ public:
     bool onMouseUp(float x, float y);
 
 private:
-    int hoveredIndex_ = -1;
+    int hoveredIndex_ = -1, pressedIndex_ = -1;
     motion::SpringTrack posTrack_{3, 3}, widthTrack_{100, 100};
     bool thumbInitialized_ = false;
 };
@@ -285,7 +284,7 @@ public:
     bool onMouseUp(float x, float y);
 
 private:
-    bool hovered_ = false;
+    bool hovered_ = false, pressed_ = false;
     motion::SpringTrack knobTrack_{0, 0};
     bool initialized_ = false;
 };

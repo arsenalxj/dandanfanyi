@@ -11,12 +11,15 @@
 #include <uiautomation.h>
 #include <UIAutomationClient.h>
 #include <shellapi.h>
-#include <thread>
+#include <shellscalingapi.h>
+#include <condition_variable>
+#include <new>
 #include <atomic>
 #include <mutex>
 #include <chrono>
 #include <memory>
 #include <vector>
+#include <utility>
 #include <algorithm>
 #include <cmath>
 
@@ -71,116 +74,166 @@ struct BstrGuard {
     ~BstrGuard() { if (v) SysFreeString(v); }
 };
 
-struct ComGuard {
-    bool ok = false;
-    bool uninit = false;
-    ~ComGuard() { if (ok && uninit) CoUninitialize(); }
-};
-
-// 向上遍历最多 5 层父控件查找 TextPattern.GetSelection；绝不回退 DocumentRange 读全文
-bool readSelectionFromElement(IUIAutomation* uia, Microsoft::WRL::ComPtr<IUIAutomationElement> node,
-                              std::wstring& outText, bool& outPassword) {
-    outPassword = false;
-    if (!uia || !node) return false;
-    Microsoft::WRL::ComPtr<IUIAutomationTreeWalker> walker;
-    uia->get_ControlViewWalker(&walker);
-
-    for (int depth = 0; depth < 5 && node; ++depth) {
-        BOOL isPwd = FALSE;
-        if (SUCCEEDED(node->get_CurrentIsPassword(&isPwd)) && isPwd) {
-            outPassword = true;
-            return false;
-        }
-        Microsoft::WRL::ComPtr<IUIAutomationTextPattern> tp;
-        if (SUCCEEDED(node->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&tp))) && tp) {
-            Microsoft::WRL::ComPtr<IUIAutomationTextRangeArray> ranges;
-            if (SUCCEEDED(tp->GetSelection(&ranges)) && ranges) {
-                int count = 0;
-                ranges->get_Length(&count);
-                std::wstring combined;
-                for (int i = 0; i < count; ++i) {
-                    Microsoft::WRL::ComPtr<IUIAutomationTextRange> r;
-                    if (FAILED(ranges->GetElement(i, &r)) || !r) continue;
-                    BstrGuard b;
-                    if (FAILED(r->GetText(-1, &b.v)) || !b.v) continue;
-                    std::wstring piece(b.v);
-                    if (!trim(wideToUtf8(piece)).empty()) {
-                        if (!combined.empty()) {
-                            wchar_t lastCh = combined.back();
-                            wchar_t firstCh = piece.empty() ? 0 : piece.front();
-                            auto asciiAlnum = [](wchar_t c) {
-                                return (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
-                            };
-                            if (asciiAlnum(lastCh) && asciiAlnum(firstCh)) combined.push_back(L' ');
-                        }
-                        combined += piece;
-                    }
-                }
-                std::string cleaned = trim(wideToUtf8(combined));
-                if (!cleaned.empty()) {
-                    outText = utf8ToWide(cleaned);
-                    return true;
-                }
-            }
-        }
-        if (!walker) break;
-        Microsoft::WRL::ComPtr<IUIAutomationElement> parent;
-        if (FAILED(walker->GetParentElement(node.Get(), &parent)) || !parent) break;
-        node = parent;
-    }
+// 由系统线程池接管任务，提交失败时上下文仍归调用方，没有半启动的可 join 线程。
+template<class Task>
+bool submitWorker(Task task) {
+    auto* context = new (std::nothrow) Task(std::move(task));
+    if (!context) return false;
+    if (TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void* arg) {
+        std::unique_ptr<Task> work(static_cast<Task*>(arg));
+        (*work)();
+    }, context, nullptr)) return true;
+    delete context;
     return false;
 }
 
-CaptureOutcome performUiaCapture() {
-    CaptureOutcome outcome;
-    HWND fg = GetForegroundWindow();
-    DWORD fgPid = 0;
-    if (fg) GetWindowThreadProcessId(fg, &fgPid);
-    if (fgPid == GetCurrentProcessId()) {
-        outcome.status = CaptureOutcome::Status::none;
-        return outcome;
-    }
-    outcome.sourceProcessExe = processNameOfWindow(fg);
+struct Apartment {
+    explicit Apartment(winrt::apartment_type type) { winrt::init_apartment(type); }
+    ~Apartment() { winrt::uninit_apartment(); }
+};
 
-    POINT pt{};
-    GetCursorPos(&pt);
+using Microsoft::WRL::ComPtr;
+using CaptureStatus = CaptureOutcome::Status;
 
-    Microsoft::WRL::ComPtr<IUIAutomation> uia;
-    HRESULT hr = CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
-    if (FAILED(hr) || !uia) {
-        outcome.status = CaptureOutcome::Status::none;
-        return outcome;
-    }
+struct SelectionSource {
+    HWND window = nullptr;
+    DWORD pid = 0;
+    HWND focus = nullptr;
+    POINT point{};
 
-    std::wstring text;
-    bool password = false;
-    Microsoft::WRL::ComPtr<IUIAutomationElement> focused;
-    if (SUCCEEDED(uia->GetFocusedElement(&focused)) && focused) {
-        if (readSelectionFromElement(uia.Get(), focused, text, password)) {
-            outcome.status = CaptureOutcome::Status::ok;
-            outcome.text = wideToUtf8(text);
-            return outcome;
-        }
-        if (password) {
-            outcome.status = CaptureOutcome::Status::passwordProtected;
-            return outcome;
-        }
+    static SelectionSource current(POINT pt) {
+        SelectionSource source;
+        source.point = pt;
+        source.window = GetForegroundWindow();
+        GUITHREADINFO gui{sizeof(gui)};
+        DWORD tid = GetWindowThreadProcessId(source.window, &source.pid);
+        if (tid && GetGUIThreadInfo(tid, &gui)) source.focus = gui.hwndFocus;
+        return source;
     }
 
-    Microsoft::WRL::ComPtr<IUIAutomationElement> atPoint;
-    if (SUCCEEDED(uia->ElementFromPoint(pt, &atPoint)) && atPoint) {
-        if (readSelectionFromElement(uia.Get(), atPoint, text, password)) {
-            outcome.status = CaptureOutcome::Status::ok;
-            outcome.text = wideToUtf8(text);
-            return outcome;
+    bool matches() const {
+        if (!window || !pid || pid == GetCurrentProcessId()) return false;
+        auto other = current(point);
+        return window == other.window && pid == other.pid && focus == other.focus;
+    }
+};
+
+// 预检快照只活在同一个 MTA 工作线程，不把 COM 指针传到主线程或跨 apartment 比较。
+struct SelectionSnapshot {
+    ComPtr<IUIAutomationElement> focused;
+    ComPtr<IUIAutomationElement> owner;
+    std::vector<ComPtr<IUIAutomationTextRange>> ranges;
+    std::string text;
+};
+
+bool sameElement(IUIAutomation* uia, IUIAutomationElement* a, IUIAutomationElement* b) {
+    BOOL same = FALSE;
+    return SUCCEEDED(uia->CompareElements(a, b, &same)) && same;
+}
+
+// 必须沿原始树找到属于来源顶层窗口的原生控件。仅比较 exe 或进程不能区分同应用的多个窗口。
+CaptureStatus checkElement(IUIAutomationTreeWalker* walker, IUIAutomationElement* element,
+                           const SelectionSource& source) {
+    ComPtr<IUIAutomationElement> node = element;
+    for (int depth = 0; depth < 64 && node; ++depth) {
+        int pid = 0;
+        BOOL password = FALSE;
+        UIA_HWND native{};
+        if (FAILED(node->get_CurrentProcessId(&pid)) || static_cast<DWORD>(pid) != source.pid)
+            return CaptureStatus::changed;
+        if (FAILED(node->get_CurrentIsPassword(&password))) return CaptureStatus::none;
+        if (password) return CaptureStatus::passwordProtected;
+        if (FAILED(node->get_CurrentNativeWindowHandle(&native))) return CaptureStatus::none;
+        if (native) {
+            return GetAncestor(reinterpret_cast<HWND>(native), GA_ROOT) == source.window
+                ? CaptureStatus::ok : CaptureStatus::changed;
         }
-        if (password) {
-            outcome.status = CaptureOutcome::Status::passwordProtected;
-            return outcome;
+        ComPtr<IUIAutomationElement> parent;
+        if (FAILED(walker->GetParentElement(node.Get(), &parent))) break;
+        node = std::move(parent);
+    }
+    return CaptureStatus::none;
+}
+
+CaptureStatus readRanges(IUIAutomationTextPattern* pattern, SelectionSnapshot& snapshot,
+                         bool saveRanges, const SelectionSnapshot* expected) {
+    constexpr int limit = 5000;
+    ComPtr<IUIAutomationTextRangeArray> ranges;
+    int count = 0;
+    if (FAILED(pattern->GetSelection(&ranges)) || !ranges || FAILED(ranges->get_Length(&count)))
+        return CaptureStatus::none;
+    if (expected && expected->ranges.size() != static_cast<size_t>(count)) return CaptureStatus::changed;
+    if (count <= 0 || count > limit) return CaptureStatus::none;
+    std::wstring combined;
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IUIAutomationTextRange> range;
+        if (FAILED(ranges->GetElement(i, &range)) || !range) return CaptureStatus::none;
+        if (expected) {
+            BOOL equal = FALSE;
+            // Compare 要求两端点都相同；相同文字出现在别处不能通过复核。
+            if (FAILED(range->Compare(expected->ranges[i].Get(), &equal)) || !equal) return CaptureStatus::changed;
+        } else if (saveRanges) {
+            ComPtr<IUIAutomationTextRange> copy;
+            if (FAILED(range->Clone(&copy)) || !copy) return CaptureStatus::none;
+            snapshot.ranges.push_back(std::move(copy));
+        }
+        BstrGuard b;
+        if (FAILED(range->GetText(limit + 1 - static_cast<int>(combined.size()), &b.v)) || !b.v)
+            return CaptureStatus::none;
+        std::wstring_view piece(b.v, SysStringLen(b.v));
+        if (piece.empty()) continue;
+        auto asciiAlnum = [](wchar_t c) {
+            return (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+        };
+        if (!combined.empty() && asciiAlnum(combined.back()) && asciiAlnum(piece.front())) combined.push_back(L' ');
+        if (combined.size() + piece.size() > limit) return CaptureStatus::none;
+        combined.append(piece);
+    }
+    snapshot.text = trim(wideToUtf8(combined));
+    if (expected && snapshot.text != expected->text) return CaptureStatus::changed;
+    return snapshot.text.empty() ? CaptureStatus::none : CaptureStatus::ok;
+}
+
+CaptureStatus readSelection(IUIAutomation* uia, const SelectionSource& source, bool orb,
+                            SelectionSnapshot& snapshot, const SelectionSnapshot* expected) {
+    if (!source.matches()) return CaptureStatus::changed;
+    ComPtr<IUIAutomationTreeWalker> walker;
+    if (FAILED(uia->get_RawViewWalker(&walker)) || !walker ||
+        FAILED(uia->GetFocusedElement(&snapshot.focused)) || !snapshot.focused) return CaptureStatus::none;
+    auto status = checkElement(walker.Get(), snapshot.focused.Get(), source);
+    if (status != CaptureStatus::ok) return status;
+    if (expected && !sameElement(uia, snapshot.focused.Get(), expected->focused.Get())) return CaptureStatus::changed;
+
+    // 鼠标划词绑定抬起位置，快捷键优先用焦点；仅无 TextPattern 时才查另一入口。
+    for (int pass = 0; pass < 2; ++pass) {
+        ComPtr<IUIAutomationElement> node;
+        if ((pass == 0) == orb) {
+            if (GetAncestor(WindowFromPoint(source.point), GA_ROOT) != source.window) return CaptureStatus::changed;
+            if (FAILED(uia->ElementFromPoint(source.point, &node)) || !node) return CaptureStatus::none;
+            status = checkElement(walker.Get(), node.Get(), source);
+            if (status != CaptureStatus::ok) return status;
+        } else {
+            node = snapshot.focused;
+        }
+        for (int depth = 0; depth < 5 && node; ++depth) {
+            ComPtr<IUIAutomationTextPattern> pattern;
+            HRESULT hr = node->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&pattern));
+            if (FAILED(hr) && hr != UIA_E_NOTSUPPORTED && hr != E_NOINTERFACE) return CaptureStatus::none;
+            if (pattern) {
+                if (depth) {
+                    status = checkElement(walker.Get(), node.Get(), source);
+                    if (status != CaptureStatus::ok) return status;
+                }
+                if (expected && !sameElement(uia, node.Get(), expected->owner.Get())) return CaptureStatus::changed;
+                snapshot.owner = std::move(node);
+                return readRanges(pattern.Get(), snapshot, orb && !expected, expected);
+            }
+            ComPtr<IUIAutomationElement> parent;
+            if (FAILED(walker->GetParentElement(node.Get(), &parent))) return CaptureStatus::none;
+            node = std::move(parent);
         }
     }
-    outcome.status = CaptureOutcome::Status::none;
-    return outcome;
+    return CaptureStatus::none;
 }
 
 bool isExcludedProcessName(const std::wstring& exeLower, const std::vector<ExcludedApp>& excluded) {
@@ -209,7 +262,7 @@ bool systemPrefersDark() {
 } // namespace
 
 // ============================================================================
-// HotKeyController（用独立临时 ID 试注册，保证正式绑定绝对不被失败操作破坏）
+// HotKeyController：保持旧注册直到新组合全部到位，不以相同 ID 叠加注册。
 // ============================================================================
 
 HotKeyController::HotKeyController(HWND messageHwnd) : hwnd_(messageHwnd) {
@@ -217,7 +270,7 @@ HotKeyController::HotKeyController(HWND messageHwnd) : hwnd_(messageHwnd) {
 }
 
 HotKeyController::~HotKeyController() {
-    for (int i = 0; i < 3; ++i) unregisterId(kIds[i]);
+    for (int id : ids_) unregisterId(id);
 }
 
 unsigned int HotKeyController::toWinModifiers(uint32_t mods) {
@@ -235,116 +288,195 @@ bool HotKeyController::registerId(int id, const HotKeyShortcut& sc) {
 }
 
 void HotKeyController::unregisterId(int id) {
-    if (hwnd_) UnregisterHotKey(hwnd_, id);
+    if (hwnd_ && id) UnregisterHotKey(hwnd_, id);
+}
+
+std::optional<HotKeyAction> HotKeyController::actionForId(WPARAM id) const {
+    for (size_t i = 0; i < ids_.size(); ++i) {
+        if (id && id == static_cast<WPARAM>(ids_[i])) return static_cast<HotKeyAction>(i);
+    }
+    return std::nullopt;
 }
 
 bool HotKeyController::initialize(const HotKeyShortcut& toggle, const HotKeyShortcut& selection, const HotKeyShortcut& screenshot) {
-    HotKeyShortcut desired[3] = {toggle, selection, screenshot};
-    for (int i = 0; i < 3; ++i) {
-        // 先 probe 再注册正式 ID，互不影响
-        bool probeOk = registerId(kProbeIds[i], desired[i]);
-        if (probeOk) unregisterId(kProbeIds[i]);
-        bool formalOk = probeOk && registerId(kIds[i], desired[i]);
-        registered_[i] = formalOk;
-        current_[i] = desired[i]; // 保存偏好想要的组合；注册失败即冲突态
+    Bindings desired{toggle, selection, screenshot};
+    if (ids_[0] || ids_[1] || ids_[2]) return replaceAll(desired);
+    // 首次启动时允许部分可用；偏好与各动作的实际注册状态分别保留。
+    current_ = desired;
+    for (size_t i = 0; i < ids_.size(); ++i) {
+        if (registerId(kIds[i], desired[i])) ids_[i] = kIds[i];
     }
-    return registered_[0] && registered_[1] && registered_[2];
+    return ids_[0] && ids_[1] && ids_[2];
 }
 
-bool HotKeyController::apply(HotKeyAction action, const HotKeyShortcut& desired) {
-    int idx = static_cast<int>(action);
-    if (idx < 0 || idx >= 3 || !desired.isValid()) return false;
-    for (int i = 0; i < 3; ++i) {
-        if (i != idx && current_[i] == desired && registered_[i]) return false; // 应用内重复
+bool HotKeyController::replaceAll(const Bindings& desired, const std::array<bool, 3>& active) {
+    std::array<int, 3> next{};
+    for (size_t i = 0; i < next.size(); ++i) {
+        if (!active[i]) continue;
+        for (size_t j = 0; j < i; ++j) {
+            if (active[j] && desired[i] == desired[j]) return false;
+        }
+        // 默认组合可能已由另一动作占用；只换映射，不释放组合再抢注。
+        for (size_t j = 0; j < ids_.size(); ++j) {
+            if (ids_[j] && current_[j] == desired[i]) next[i] = ids_[j];
+        }
     }
-    // 先用临时 ID 试注册 desired（不会覆盖同 ID 下的旧正式热键）
-    if (!registerId(kProbeIds[idx], desired)) return false; // 系统或其他进程占用 → 原绑定原封不动
-    unregisterId(kProbeIds[idx]);
-
-    // 正式提交到正式 ID（同 ID 直接替换旧热键）
-    if (!registerId(kIds[idx], desired)) {
-        // 极小概率刚试完被抢占：回滚注册原组合
-        registerId(kIds[idx], current_[idx]);
-        return false;
+    for (size_t i = 0; i < next.size(); ++i) {
+        if (!active[i] || next[i]) continue;
+        // 六个 ID 足以同时持有全套新旧组合，且不含前台 Esc 的 0x4454。
+        int freeId = *std::find_if(std::begin(kIds), std::end(kIds), [&](int id) {
+            return !actionForId(id) && std::find(next.begin(), next.end(), id) == next.end();
+        });
+        if (!registerId(freeId, desired[i])) {
+            for (int id : next) if (id && !actionForId(id)) unregisterId(id);
+            return false;
+        }
+        next[i] = freeId;
     }
-    current_[idx] = desired;
-    registered_[idx] = true;
+    ids_.swap(next);
+    current_ = desired;
+    for (int id : next) if (id && !actionForId(id)) unregisterId(id);
     return true;
 }
 
-bool HotKeyController::restoreDefaults() {
-    HotKeyShortcut def[3] = {
-        HotKeyShortcut::defaultFor(HotKeyAction::toggleInput),
-        HotKeyShortcut::defaultFor(HotKeyAction::translateSelection),
-        HotKeyShortcut::defaultFor(HotKeyAction::translateScreenshot)
-    };
-    // 三组全部通过临时 ID 试注册成功才提交（同一时刻三组同时占用验证互不冲突且系统可用）
-    int probedCount = 0;
-    for (int i = 0; i < 3; ++i) {
-        if (!registerId(kProbeIds[i], def[i])) {
-            for (int j = 0; j < probedCount; ++j) unregisterId(kProbeIds[j]);
-            return false; // 原三组完全未动
-        }
-        ++probedCount;
-    }
-    for (int i = 0; i < 3; ++i) unregisterId(kProbeIds[i]);
+bool HotKeyController::apply(HotKeyAction action, const HotKeyShortcut& desired) {
+    size_t idx = static_cast<size_t>(action);
+    if (idx >= ids_.size()) return false;
+    auto bindings = current_;
+    bindings[idx] = desired;
+    std::array<bool, 3> active{};
+    for (size_t i = 0; i < ids_.size(); ++i) active[i] = i == idx || ids_[i];
+    return replaceAll(bindings, active);
+}
 
-    // 三组已验证可用，正式切换
-    for (int i = 0; i < 3; ++i) {
-        if (registerId(kIds[i], def[i])) {
-            current_[i] = def[i];
-            registered_[i] = true;
-        } else {
-            registerId(kIds[i], current_[i]);
-        }
-    }
-    return registered_[0] && registered_[1] && registered_[2];
+bool HotKeyController::restoreDefaults() {
+    return replaceAll({HotKeyShortcut::defaultFor(HotKeyAction::toggleInput),
+                       HotKeyShortcut::defaultFor(HotKeyAction::translateSelection),
+                       HotKeyShortcut::defaultFor(HotKeyAction::translateScreenshot)});
 }
 
 // ============================================================================
 // 纯 UIA 异步划词
 // ============================================================================
 
-void captureSelectionAsync(MainThreadPoster poster,
-                           std::function<void(CaptureOutcome)> callback,
-                           int timeoutMs) {
-    struct Shared {
-        std::mutex mutex;
-        bool done = false;
-        MainThreadPoster poster;
-        std::function<void(CaptureOutcome)> callback;
+namespace {
 
-        void finish(CaptureOutcome outcome) {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (done) return;
-            done = true;
-            auto cb = callback;
-            auto p = poster;
-            p([cb, outcome]() mutable { cb(outcome); });
+using Clock = std::chrono::steady_clock;
+using CaptureCallback = std::function<void(CaptureOutcome)>;
+
+struct CaptureRequest : std::enable_shared_from_this<CaptureRequest> {
+    SelectionSource source;
+    MainThreadPoster poster;
+    CaptureCallback callback;
+    Clock::time_point deadline;
+    std::mutex mutex;
+    std::condition_variable done;
+
+    void finish(CaptureOutcome result) {
+        CaptureCallback cb;
+        {
+            std::lock_guard lock(mutex);
+            if (!callback) return;
+            cb = std::exchange(callback, nullptr);
         }
-    };
-    auto shared = std::make_shared<Shared>();
-    shared->poster = std::move(poster);
-    shared->callback = std::move(callback);
+        done.notify_one();
+        poster([src = source, until = deadline, cb = std::move(cb), result = std::move(result)]() mutable {
+            if (Clock::now() >= until) result = {CaptureStatus::timeout};
+            else if (result.status == CaptureStatus::ok && !src.matches()) result = {CaptureStatus::changed};
+            cb(std::move(result));
+        });
+    }
 
-    std::thread([shared]() {
-        ComGuard com;
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
-        com.ok = SUCCEEDED(hr);
-        com.uninit = (hr == S_OK || hr == S_FALSE); // RPC_E_CHANGED_MODE 失败时不由我们 uninit
-        CaptureOutcome outcome;
-        if (com.ok || hr == RPC_E_CHANGED_MODE) {
-            outcome = performUiaCapture();
+    bool watch() {
+        if (submitWorker([self = shared_from_this()] {
+            std::unique_lock lock(self->mutex);
+            if (self->done.wait_until(lock, self->deadline, [&] { return !self->callback; })) return;
+            lock.unlock();
+            self->finish({CaptureStatus::timeout});
+        })) return true;
+        finish({});
+        return false;
+    }
+};
+
+// 唯一允许进入第二次读取的路径是尚未失效的浮标点击。取消时唤醒工作线程就地释放 UIA 对象。
+struct OrbSession {
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::shared_ptr<CaptureRequest> confirmation;
+    bool closed = false;
+
+    void close(std::shared_ptr<CaptureRequest> request = {}) {
+        std::unique_lock lock(mutex);
+        if (closed) {
+            lock.unlock();
+            if (request) request->finish({CaptureStatus::changed});
+            return;
         }
-        shared->finish(outcome);
-    }).detach();
+        closed = true;
+        confirmation = std::move(request);
+        ready.notify_one();
+    }
 
-    std::thread([shared, timeoutMs]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs));
-        CaptureOutcome timeoutOutcome;
-        timeoutOutcome.status = CaptureOutcome::Status::timeout;
-        shared->finish(timeoutOutcome);
-    }).detach();
+    std::shared_ptr<CaptureRequest> waitForClick() {
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, std::chrono::seconds(7), [&] { return closed; });
+        closed = true;
+        return std::move(confirmation);
+    }
+};
+
+std::shared_ptr<CaptureRequest> makeRequest(SelectionSource source, MainThreadPoster poster,
+                                            CaptureCallback cb, int timeoutMs) {
+    auto request = std::make_shared<CaptureRequest>();
+    request->source = source;
+    request->poster = std::move(poster);
+    request->callback = std::move(cb);
+    request->deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+    return request;
+}
+
+void runCapture(std::shared_ptr<CaptureRequest> request, const std::shared_ptr<OrbSession>& orb) {
+    try {
+        Apartment apt(winrt::apartment_type::multi_threaded);
+        ComPtr<IUIAutomation2> uia;
+        if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) || !uia)
+            return request->finish({});
+        uia->put_ConnectionTimeout(2000);
+        uia->put_TransactionTimeout(2000);
+        SelectionSnapshot first;
+        auto status = readSelection(uia.Get(), request->source, !!orb, first, nullptr);
+        if (status != CaptureStatus::ok) return request->finish({status});
+        if (orb) {
+            // 预检不把文字传出工作线程；明确点击后重新取值，绝不提交快照里的文字。
+            request->finish({CaptureStatus::ok});
+            request = orb->waitForClick();
+            if (!request) return;
+            SelectionSnapshot fresh;
+            status = readSelection(uia.Get(), request->source, true, fresh, &first);
+            if (status != CaptureStatus::ok) return request->finish({status});
+            first = std::move(fresh);
+        }
+        request->finish({CaptureStatus::ok, std::move(first.text), processNameOfWindow(request->source.window)});
+    } catch (const winrt::hresult_error&) {
+        request->finish({});
+    } catch (const std::exception&) {
+        request->finish({});
+    }
+}
+
+void startCapture(const std::shared_ptr<CaptureRequest>& request, std::shared_ptr<OrbSession> orb = {}) {
+    if (!request->source.matches()) return request->finish({CaptureStatus::changed});
+    if (!request->watch()) return;
+    if (!submitWorker([request, orb = std::move(orb)] { runCapture(request, orb); })) request->finish({});
+}
+
+} // namespace
+
+void captureSelectionAsync(MainThreadPoster poster, CaptureCallback callback, int timeoutMs) {
+    POINT point{};
+    GetCursorPos(&point);
+    startCapture(makeRequest(SelectionSource::current(point), std::move(poster), std::move(callback), timeoutMs));
 }
 
 // ============================================================================
@@ -358,14 +490,16 @@ struct SelectionOrbController::Impl {
     std::vector<ExcludedApp> excluded;
     HHOOK mouseHook = nullptr;
     HWINEVENTHOOK fgHook = nullptr;
+    HWINEVENTHOOK focusHook = nullptr;
     HWND orbWnd = nullptr;
 
     bool leftDown = false;
     POINT downPt{};
     POINT lastUpPt{};
     DWORD lastUpTick = 0;
-    std::wstring preflightText;
-    uint64_t precheckGeneration = 0;
+    SelectionSource source;
+    std::shared_ptr<OrbSession> session;
+    UINT_PTR precheckGeneration = 0;
     bool visible = false;
     double entranceScale = 1.0;
     DWORD entranceStartTick = 0;
@@ -378,23 +512,34 @@ struct SelectionOrbController::Impl {
         mouseHook = SetWindowsHookExW(WH_MOUSE_LL, &Impl::lowLevelMouseProc, nullptr, 0);
         fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                                  &Impl::foregroundChangedProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+        focusHook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, nullptr,
+                                    &Impl::foregroundChangedProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+        if (!mouseHook || !fgHook || !focusHook) uninstallHooks();
     }
 
     void uninstallHooks() {
         if (mouseHook) { UnhookWindowsHookEx(mouseHook); mouseHook = nullptr; }
         if (fgHook) { UnhookWinEvent(fgHook); fgHook = nullptr; }
+        if (focusHook) { UnhookWinEvent(focusHook); focusHook = nullptr; }
         if (activeInstance == this) activeInstance = nullptr;
     }
 
     static void CALLBACK foregroundChangedProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
         Impl* self = activeInstance;
-        if (!self || !self->visible) return;
-        // 切到非本进程前台窗口不立即关（点击浮标窗口本身 EX_NOACTIVATE 不会切前台）；切到自身其他窗口时忽略
-        if (hwnd == self->orbWnd || hwnd == self->mainHwnd) return;
-        self->hideOrbInternal();
+        if (!self || !self->source.window || hwnd == self->orbWnd) return;
+        // 浏览器会对同一焦点重复派发 EVENT_OBJECT_FOCUS。只在真正切走时取消，
+        // 点击时仍在工作线程复核 UIA 元素和选区两端，不能以事件本身代替比较。
+        if (!self->source.matches()) self->hideOrbInternal();
     }
 
     void hideOrbInternal() {
+        ++precheckGeneration;
+        if (session) std::exchange(session, nullptr)->close();
+        source = {};
+        hideWindow();
+    }
+
+    void hideWindow() {
         if (visible) {
             visible = false;
             if (orbWnd) {
@@ -405,14 +550,15 @@ struct SelectionOrbController::Impl {
         }
     }
 
-    void showOrbAt(POINT cursorPt, const std::wstring& text) {
-        preflightText = text;
+    void showOrbAt(POINT cursorPt) {
         if (!orbWnd) createOrbWindow();
-        if (!orbWnd) return;
+        if (!orbWnd) return hideOrbInternal();
 
-        float dpiScale = static_cast<float>(GetDpiForWindow(mainHwnd)) / 96.0f;
-        int sizePx = static_cast<int>(std::round(28.0f * dpiScale));
         HMONITOR mon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
+        UINT dpi = 96, dpiY = 96;
+        if (FAILED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpi, &dpiY))) dpi = GetDpiForWindow(mainHwnd);
+        const float dpiScale = dpi / 96.0f;
+        const int sizePx = static_cast<int>(std::round(28.0f * dpiScale));
         MONITORINFO mi{sizeof(MONITORINFO)};
         GetMonitorInfoW(mon, &mi);
         int marginPx = static_cast<int>(std::round(12.0f * dpiScale));
@@ -428,7 +574,7 @@ struct SelectionOrbController::Impl {
         visible = true;
         entranceStartTick = GetTickCount();
         entranceScale = motionReduce() ? 1.0 : 0.72;
-        SetTimer(orbWnd, kDandanTimerOrbLifecycle, 120, nullptr);
+        if (!SetTimer(orbWnd, kDandanTimerOrbLifecycle, 120, nullptr)) return hideOrbInternal();
         if (!motionReduce()) SetTimer(orbWnd, kDandanTimerOrbEntrance, 16, nullptr);
         InvalidateRect(orbWnd, nullptr, TRUE);
     }
@@ -443,22 +589,17 @@ struct SelectionOrbController::Impl {
 
     void createOrbWindow();
     void startPrecheck() {
-        if (!enabled) return;
-        HWND fg = GetForegroundWindow();
-        std::wstring exe = processNameOfWindow(fg);
-        if (isExcludedProcessName(exe, excluded)) return;
-        uint64_t gen = ++precheckGeneration;
-        Impl* raw = this;
-        captureSelectionAsync(poster, [raw, gen](CaptureOutcome outcome) {
-            if (!activeInstance || activeInstance != raw || raw->precheckGeneration != gen || !raw->enabled) return;
-            if (outcome.status == CaptureOutcome::Status::ok && !outcome.text.empty()) {
-                POINT pt{};
-                GetCursorPos(&pt);
-                raw->showOrbAt(pt, utf8ToWide(outcome.text));
-            } else {
-                raw->hideOrbInternal();
-            }
+        if (!enabled || !source.matches() || isExcludedProcessName(processNameOfWindow(source.window), excluded))
+            return hideOrbInternal();
+        session = std::make_shared<OrbSession>();
+        auto request = makeRequest(source, poster, [weak = std::weak_ptr(session)](CaptureOutcome outcome) {
+            auto live = weak.lock();
+            Impl* self = activeInstance;
+            if (!live || !self || self->session != live) return;
+            if (outcome.status == CaptureStatus::ok) self->showOrbAt(self->source.point);
+            else self->hideOrbInternal();
         }, 2500);
+        startCapture(request, session);
     }
 
     static LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -466,12 +607,16 @@ struct SelectionOrbController::Impl {
         if (nCode == HC_ACTION && self) {
             auto* ms = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
             if (wParam == WM_LBUTTONDOWN) {
-                self->leftDown = true;
+                RECT orbRect{};
+                bool onOrb = self->visible && GetWindowRect(self->orbWnd, &orbRect) && PtInRect(&orbRect, ms->pt);
+                self->leftDown = !onOrb;
                 self->downPt = ms->pt;
-                if (self->visible && self->orbWnd) {
-                    RECT r{};
-                    GetWindowRect(self->orbWnd, &r);
-                    if (!PtInRect(&r, ms->pt)) self->hideOrbInternal();
+                if (!onOrb) self->hideOrbInternal();
+                // 浏览器仍在前台时，短按不会切换焦点，也可能完全落在两次定时检查之间。
+                RECT panel{};
+                if (IsWindowVisible(self->mainHwnd) && GetWindowRect(self->mainHwnd, &panel) &&
+                    !PtInRect(&panel, ms->pt) && !self->visible) {
+                    PostMessageW(self->mainHwnd, kDandanMsgOutsideClick, 0, 0);
                 }
             } else if (wParam == WM_LBUTTONUP) {
                 bool wasDown = self->leftDown;
@@ -501,10 +646,11 @@ struct SelectionOrbController::Impl {
                 }
                 if (dragSelect || doubleClick) {
                     // 投递到主线程异步 UIA 预检，不在钩子回调内直接做 COM 调用
-                    PostMessageW(self->mainHwnd, kDandanMsgOrbPrecheck, 0, 0);
+                    self->source = SelectionSource::current(ms->pt);
+                    PostMessageW(self->mainHwnd, kDandanMsgOrbPrecheck, 0, static_cast<LPARAM>(self->precheckGeneration));
                 }
-            } else if (wParam == WM_MOUSEWHEEL) {
-                if (self->visible) self->hideOrbInternal();
+            } else if (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL || wParam == WM_RBUTTONDOWN) {
+                self->hideOrbInternal();
             }
         }
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -521,12 +667,17 @@ struct SelectionOrbController::Impl {
         }
         case WM_ERASEBKGND:
             return 1;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
         case WM_LBUTTONUP: {
-            hideOrbInternal();
-            PostMessageW(mainHwnd, kDandanMsgOrbClicked, 0, 0);
+            if (!visible) return 0;
+            hideWindow(); // 只收起外观，保留当前代次的唯一一次确认机会。
+            if (!PostMessageW(mainHwnd, kDandanMsgOrbClicked, 0, static_cast<LPARAM>(precheckGeneration)))
+                hideOrbInternal();
             return 0;
         }
         case WM_TIMER:
+            if (!visible) return 0;
             if (wParam == kDandanTimerOrbLifecycle) {
                 // 3.5 秒超时关闭；或鼠标移离浮标过远提前关闭
                 if (orbWnd) {
@@ -536,7 +687,7 @@ struct SelectionOrbController::Impl {
                     GetCursorPos(&pt);
                     POINT center{ (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
                     double dist = std::hypot(pt.x - center.x, pt.y - center.y);
-                    if (dist > 220.0 || ++lifeTicks >= 29) { // 120ms × 29 ≈ 3.48s；另加显示时长判断
+                    if (dist > 220.0 || GetTickCount() - entranceStartTick >= 3500 || !source.matches()) {
                         hideOrbInternal();
                         break;
                     }
@@ -562,7 +713,7 @@ struct SelectionOrbController::Impl {
         case WM_DESTROY:
             if (orbWnd == hWnd) {
                 orbWnd = nullptr;
-                visible = false;
+                hideOrbInternal();
             }
             return 0;
         default:
@@ -570,8 +721,6 @@ struct SelectionOrbController::Impl {
         }
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
-
-    int lifeTicks = 0;
 
     void drawOrb(HDC hdc) {
         RECT client{};
@@ -665,7 +814,8 @@ void SelectionOrbController::setEnabled(bool enabled, const SettingsStore& setti
 
 void SelectionOrbController::stop() {
     impl_->enabled = false;
-    ++impl_->precheckGeneration;
+    impl_->leftDown = false;
+    impl_->lastUpTick = 0;
     impl_->uninstallHooks();
     impl_->hideOrbInternal();
 }
@@ -679,35 +829,34 @@ bool SelectionOrbController::isOrbVisible() const {
 }
 
 void SelectionOrbController::refreshExclusions(const SettingsStore& settings) {
+    impl_->hideOrbInternal();
     impl_->excluded = settings.excludedApps();
 }
 
-void SelectionOrbController::confirmOrbSelection(std::function<void(CaptureOutcome)> callback) {
-    std::wstring expected = impl_->preflightText;
-    impl_->hideOrbInternal();
-    captureSelectionAsync(impl_->poster, [expected, cb = std::move(callback)](CaptureOutcome outcome) mutable {
-        if (outcome.status == CaptureOutcome::Status::ok) {
-            // 复核选区文字与预检时完全一致才提交
-            if (utf8ToWide(outcome.text) != expected) {
-                outcome.status = CaptureOutcome::Status::none;
-                outcome.text.clear();
-            }
-        }
-        cb(outcome);
-    }, 3000);
+void SelectionOrbController::confirmOrbSelection(CaptureCallback callback) {
+    auto session = impl_->session;
+    if (!session || !impl_->source.matches()) {
+        impl_->hideOrbInternal();
+        callback({CaptureStatus::changed});
+        return;
+    }
+    impl_->hideWindow();
+    auto request = makeRequest(impl_->source, impl_->poster,
+        [session, cb = std::move(callback)](CaptureOutcome outcome) mutable {
+            auto self = Impl::activeInstance;
+            if (!self || self->session != session) outcome = {CaptureStatus::changed};
+            else self->hideOrbInternal();
+            cb(std::move(outcome));
+        }, 3000);
+    if (request->watch()) session->close(std::move(request));
 }
 
-bool SelectionOrbController::handleAppMessage(UINT msg, WPARAM, LPARAM) {
-    if (msg == kDandanMsgOrbPrecheck) {
-        impl_->lifeTicks = 0;
-        impl_->startPrecheck();
-        return true;
-    }
-    if (msg == kDandanMsgOrbClicked) {
-        // 由 AppController 走自己的确认回调流程（避免重复回调）：转发自定义通知由 AppController 主动调 confirmOrbSelection
-        return false;
-    }
-    return false;
+bool SelectionOrbController::handleAppMessage(UINT msg, WPARAM, LPARAM lParam) {
+    if (msg != kDandanMsgOrbPrecheck && msg != kDandanMsgOrbClicked) return false;
+    if (static_cast<UINT_PTR>(lParam) != impl_->precheckGeneration || !impl_->enabled) return true;
+    if (msg == kDandanMsgOrbClicked) return !impl_->session;
+    impl_->startPrecheck();
+    return true;
 }
 
 bool SelectionOrbController::handleTimer(UINT_PTR) {
@@ -720,13 +869,20 @@ bool SelectionOrbController::handleTimer(UINT_PTR) {
 
 struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
     MainThreadPoster poster;
+    std::function<void()> onRecognizing;
     CompleteCallback callback;
     HWND overlay = nullptr;
-    bool done = false;
     bool dragging = false;
     POINT startPt{};   // 屏幕物理像素坐标
     POINT currentPt{}; // 屏幕物理像素坐标
     int virtX = 0, virtY = 0, virtW = 0, virtH = 0;
+
+    using Buffer = winrt::Windows::Storage::Streams::Buffer;
+    using AsyncInfo = winrt::Windows::Foundation::IAsyncInfo;
+    static inline std::atomic_flag recognizing{};
+    std::atomic_bool cancelled{false};
+    std::mutex operationMutex;
+    AsyncInfo operation{nullptr};
 
     explicit Impl(MainThreadPoster p) : poster(std::move(p)) {}
 
@@ -747,7 +903,7 @@ struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
             CombineRgn(rgnAll, rgnAll, rgnHole, RGN_DIFF);
             DeleteObject(rgnHole);
         }
-        SetWindowRgn(overlay, rgnAll, TRUE); // 系统接管 rgnAll
+        if (!SetWindowRgn(overlay, rgnAll, TRUE)) DeleteObject(rgnAll); // 仅成功时由系统接管
         RedrawWindow(overlay, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
     }
 
@@ -787,12 +943,19 @@ struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
         }
     }
 
-    static std::vector<uint8_t> grabPixelsBGRA(RECT rc, int& outW, int& outH) {
-        outW = rc.right - rc.left;
-        outH = rc.bottom - rc.top;
-        if (outW <= 0 || outH <= 0) return {};
+    static bool grabPixelsBGRA(RECT rc, const Buffer& pixels) {
+        // 所有可能抛异常的 WinRT 访问都在 GDI 资源获取前完成。
+        auto* destination = pixels.data();
+        const auto length = pixels.Length();
+        const int outW = rc.right - rc.left;
+        const int outH = rc.bottom - rc.top;
         HDC hdcScreen = GetDC(nullptr);
+        if (!hdcScreen) return false;
         HDC hdcMem = CreateCompatibleDC(hdcScreen);
+        if (!hdcMem) {
+            ReleaseDC(nullptr, hdcScreen);
+            return false;
+        }
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth = outW;
@@ -805,144 +968,169 @@ struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
         if (!hBmp) {
             DeleteDC(hdcMem);
             ReleaseDC(nullptr, hdcScreen);
-            return {};
+            return false;
         }
         HGDIOBJ oldObj = SelectObject(hdcMem, hBmp);
-        BitBlt(hdcMem, 0, 0, outW, outH, hdcScreen, rc.left, rc.top, SRCCOPY | CAPTUREBLT);
-        std::vector<uint8_t> pixels(static_cast<size_t>(outW) * outH * 4);
-        if (bits) {
-            memcpy(pixels.data(), bits, pixels.size());
-            // CreateDIBSection + BitBlt 得到的 alpha 通道为 0，喂 SoftwareBitmap 前必须强制不透明
-            for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
-        }
-        SelectObject(hdcMem, oldObj);
+        bool copied = bits && oldObj && BitBlt(hdcMem, 0, 0, outW, outH, hdcScreen, rc.left, rc.top, SRCCOPY | CAPTUREBLT);
+        if (copied) copied = GdiFlush() != FALSE;
+        if (copied) memcpy(destination, bits, length);
+        if (oldObj) SelectObject(hdcMem, oldObj);
         DeleteObject(hBmp);
         DeleteDC(hdcMem);
         ReleaseDC(nullptr, hdcScreen);
-        return pixels;
+        return copied;
     }
 
-    void finishOverlay(bool cancelled, const std::string& errorCode = {}) {
-        auto keepAlive = shared_from_this();
-        if (done) return;
-        done = true;
-        HWND h = overlay;
-        overlay = nullptr;
-        if (h) DestroyWindow(h);
-        if (cancelled) {
-            CompleteCallback cb = std::move(callback);
-            callback = nullptr;
-            if (cb) cb("", true, "");
-            return;
+    void closeOverlay() {
+        if (HWND h = std::exchange(overlay, nullptr)) DestroyWindow(h);
+    }
+
+    // 仅在主线程消费完成回调。移除框选层不代表识别已经结束。
+    void complete(Status status, const std::string& text = {}) {
+        if (auto cb = std::exchange(callback, nullptr)) cb(status, text);
+    }
+
+    void cancel() {
+        callback = nullptr;
+        cancelled = true;
+        closeOverlay();
+        AsyncInfo pending{nullptr};
+        {
+            std::lock_guard lock(operationMutex);
+            pending = std::move(operation);
         }
+        if (!pending) return;
+        try {
+            pending.Cancel();
+        } catch (const winrt::hresult_error&) {
+            // 操作可能已结束；工作线程仍会根据 cancelled 丢弃结果。
+        } catch (const std::bad_alloc&) {
+            // 内存不足时同样保留取消标记。
+        }
+    }
+
+    Status recognize(Buffer pixels, int width, int height, std::string& text) {
+        using namespace winrt::Windows::Graphics::Imaging;
+        using namespace winrt::Windows::Media::Ocr;
+        using namespace winrt::Windows::Globalization;
+        if (cancelled) return Status::cancelled;
+        auto engine = OcrEngine::TryCreateFromLanguage(Language(L"zh-Hans"));
+        if (!engine) engine = OcrEngine::TryCreateFromLanguage(Language(L"en-US"));
+        if (!engine) engine = OcrEngine::TryCreateFromUserProfileLanguages();
+        if (!engine) return Status::noLanguage;
+        if (cancelled) return Status::cancelled;
+
+        // BitBlt 不保证 alpha 通道有效，按不透明像素处理。
+        auto* data = pixels.data();
+        const auto length = pixels.Length();
+        for (size_t i = 3; i < length; i += 4) data[i] = 255;
+        if (cancelled) return Status::cancelled;
+        auto bitmap = SoftwareBitmap::CreateCopyFromBuffer(pixels, BitmapPixelFormat::Bgra8,
+                                                           width, height, BitmapAlphaMode::Ignore);
+        pixels = nullptr;
+        if (cancelled) return Status::cancelled;
+        auto async = engine.RecognizeAsync(bitmap);
+        auto result = [&] {
+            // 在 MTA 退出前清掉取消句柄；Cancel 和 get 不持互斥锁。
+            struct OperationGuard {
+                Impl& owner;
+                ~OperationGuard() {
+                    std::lock_guard lock(owner.operationMutex);
+                    owner.operation = nullptr;
+                }
+            } guard{*this};
+            bool abort;
+            {
+                std::lock_guard lock(operationMutex);
+                abort = cancelled.load();
+                if (!abort) operation = async.as<AsyncInfo>();
+            }
+            if (abort) async.Cancel();
+            return async.get();
+        }();
+        if (cancelled) return Status::cancelled;
+        std::vector<OcrBox> boxes;
+        auto lines = result.Lines();
+        uint32_t lineCount = lines ? lines.Size() : 0;
+        for (uint32_t li = 0; li < lineCount; ++li) {
+            if (cancelled) return Status::cancelled;
+            auto words = lines.GetAt(li).Words();
+            uint32_t wordCount = words ? words.Size() : 0;
+            for (uint32_t wi = 0; wi < wordCount; ++wi) {
+                auto word = words.GetAt(wi);
+                auto value = wideToUtf8(word.Text());
+                if (trim(value).empty()) continue;
+                auto r = word.BoundingRect();
+                boxes.push_back(OcrBox{std::move(value), r.X, r.Y, r.Width, r.Height});
+            }
+        }
+        if (cancelled) return Status::cancelled;
+        if (!boxes.empty()) text = TextNormalizer::mergeOcrBoxes(boxes);
+        else text = TextNormalizer::mergeLines(trim(wideToUtf8(result.Text())));
+        return trim(text).empty() ? Status::empty : Status::success;
+    }
+
+    void runOcr(Buffer pixels, int width, int height) {
+        Status status = Status::failed;
+        std::string text;
+        try {
+            Apartment apt(winrt::apartment_type::multi_threaded);
+            status = recognize(std::move(pixels), width, height, text);
+        } catch (const winrt::hresult_error&) {
+            status = Status::failed;
+        } catch (const std::exception&) {
+            status = Status::failed;
+        }
+        recognizing.clear();
+        if (cancelled) return;
+        try {
+            poster([weak = weak_from_this(), status, text = std::move(text)] {
+                if (auto self = weak.lock()) self->complete(status, text);
+            });
+        } catch (const std::bad_alloc&) {
+            // 投递器自身无法分配消息时由主线程已启动的识别超时定时器收尾。
+        }
+    }
+
+    void finishOverlay(bool abort) {
+        auto keepAlive = shared_from_this();
+        if (!overlay) return;
+        dragging = false;
+        closeOverlay();
+        if (!callback) return;
+        if (abort) return complete(Status::cancelled);
 
         RECT rc = selectionRectScreen();
-        if (rc.right - rc.left < 4 || rc.bottom - rc.top < 4) {
-            CompleteCallback cb = std::move(callback);
-            callback = nullptr;
-            if (cb) cb("", false, "ocr_failed");
-            return;
-        }
-
-        int imgW = 0, imgH = 0;
-        std::vector<uint8_t> pixels = grabPixelsBGRA(rc, imgW, imgH);
-
-        std::weak_ptr<Impl> weakSelf = weak_from_this();
-        std::thread([weakSelf, pixels = std::move(pixels), imgW, imgH]() mutable {
-            struct AptGuard {
-                bool active = false;
-                ~AptGuard() { if (active) winrt::uninit_apartment(); }
-            } apt;
-            std::string textOut;
-            std::string errCode = "ocr_failed";
-            try {
-                winrt::init_apartment(winrt::apartment_type::multi_threaded);
-                apt.active = true;
-                using namespace winrt::Windows::Graphics::Imaging;
-                using namespace winrt::Windows::Media::Ocr;
-                using namespace winrt::Windows::Globalization;
-                using namespace winrt::Windows::Storage::Streams;
-
-                if (imgW > 0 && imgH > 0 && pixels.size() >= static_cast<size_t>(imgW) * imgH * 4) {
-                    // 纯内存流：用 WinRT BitmapEncoder 编码无损 BMP 再解码出 SoftwareBitmap（不落盘、无手动指针互操作）
-                    SoftwareBitmap bmp(nullptr);
-                    {
-                        InMemoryRandomAccessStream stream;
-                        BitmapEncoder encoder = BitmapEncoder::CreateAsync(BitmapEncoder::BmpEncoderId(), stream).get();
-                        auto pixelView = winrt::array_view<const uint8_t>(pixels.data(), static_cast<uint32_t>(pixels.size()));
-                        encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore,
-                                             static_cast<uint32_t>(imgW), static_cast<uint32_t>(imgH),
-                                             96.0f, 96.0f, pixelView);
-                        encoder.FlushAsync().get();
-                        stream.Seek(0);
-                        BitmapDecoder decoder = BitmapDecoder::CreateAsync(stream).get();
-                        bmp = decoder.GetSoftwareBitmapAsync().get();
-                    }
-
-                    OcrEngine engine = nullptr;
-                    Language zh(L"zh-Hans");
-                    engine = OcrEngine::TryCreateFromLanguage(zh);
-                    if (!engine) {
-                        Language en(L"en-US");
-                        engine = OcrEngine::TryCreateFromLanguage(en);
-                    }
-                    if (!engine) {
-                        engine = OcrEngine::TryCreateFromUserProfileLanguages();
-                    }
-                    if (engine && bmp) {
-                        auto result = engine.RecognizeAsync(bmp).get();
-                        std::vector<OcrBox> boxes;
-                        auto lines = result.Lines();
-                        uint32_t lineCount = lines ? lines.Size() : 0;
-                        for (uint32_t li = 0; li < lineCount; ++li) {
-                            auto line = lines.GetAt(li);
-                            auto words = line.Words();
-                            uint32_t wordCount = words ? words.Size() : 0;
-                            for (uint32_t wi = 0; wi < wordCount; ++wi) {
-                                auto word = words.GetAt(wi);
-                                winrt::hstring wht = word.Text();
-                                std::wstring wtext(wht.c_str(), wht.size());
-                                if (trim(wideToUtf8(wtext)).empty()) continue;
-                                auto r = word.BoundingRect();
-                                boxes.push_back(OcrBox{ wideToUtf8(wtext), r.X, r.Y, r.Width, r.Height });
-                            }
-                        }
-                        if (!boxes.empty()) {
-                            textOut = TextNormalizer::mergeOcrBoxes(boxes);
-                            if (!trim(textOut).empty()) errCode.clear();
-                            else textOut.clear();
-                        } else {
-                            std::wstring full = result.Text().c_str();
-                            std::string utf8 = trim(wideToUtf8(full));
-                            if (!utf8.empty()) {
-                                textOut = TextNormalizer::mergeLines(utf8);
-                                errCode.clear();
-                            }
-                        }
-                    }
+        const int width = rc.right - rc.left, height = rc.bottom - rc.top;
+        if (width < 4 || height < 4) return complete(Status::tooSmall);
+        // 即使 WinRT 正忙或取消未完成，也绝不为第二份截图排队分配像素。
+        if (recognizing.test_and_set()) return complete(Status::failed);
+        Status failure = Status::captureFailed;
+        try {
+            Apartment apt(winrt::apartment_type::single_threaded);
+            const auto maxDimension = winrt::Windows::Media::Ocr::OcrEngine::MaxImageDimension();
+            const uint64_t bytes = uint64_t(width) * height * 4;
+            if (static_cast<uint32_t>(std::max(width, height)) > maxDimension || bytes > UINT32_MAX) {
+                failure = Status::tooLarge;
+            } else {
+                Buffer pixels(static_cast<uint32_t>(bytes));
+                pixels.Length(static_cast<uint32_t>(bytes));
+                if (grabPixelsBGRA(rc, pixels)) {
+                    failure = Status::failed;
+                    // 必须抓取完再展示面板；启动回调也可能同步取消本次识别。
+                    onRecognizing();
+                    if (!cancelled && submitWorker([self = keepAlive, pixels = std::move(pixels), width, height]() mutable {
+                        self->runOcr(std::move(pixels), width, height);
+                    })) return;
                 }
-            } catch (...) {
-                textOut.clear();
-                errCode = "ocr_failed";
             }
-            if (textOut.empty() && errCode == "ocr_failed") {
-                // 若引擎正常识别但无字，上层按「未识别到文字」提示更贴切；区分逻辑：保持 empty_text
-                errCode = "empty_text";
-            }
-            if (auto self = weakSelf.lock()) {
-                MainThreadPoster p = self->poster;
-                p([weakSelf, textOut, errCode]() {
-                    if (auto alive = weakSelf.lock()) {
-                        if (!alive->done) {
-                            alive->done = true;
-                            CompleteCallback cb = std::move(alive->callback);
-                            alive->callback = nullptr;
-                            if (cb) cb(textOut, false, textOut.empty() ? std::string("empty_text") : std::string(""));
-                        }
-                    }
-                });
-            }
-        }).detach();
+        } catch (const winrt::hresult_error&) {
+            failure = Status::failed;
+        } catch (const std::exception&) {
+            failure = Status::failed;
+        }
+        recognizing.clear();
+        complete(failure);
     }
 
     LRESULT wndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -983,15 +1171,36 @@ struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
                 finishOverlay(false);
             }
             return 0;
+        case WM_CAPTURECHANGED:
+            if (dragging && overlay) finishOverlay(true);
+            return 0;
+        case WM_CANCELMODE:
+        case WM_CLOSE:
+            finishOverlay(true);
+            return 0;
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                finishOverlay(true);
+                return 0;
+            }
+            break;
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) {
                 finishOverlay(true);
                 return 0;
             }
             break;
-        case WM_DESTROY:
-            if (overlay == hWnd) overlay = nullptr;
+        case WM_DESTROY: {
+            SetWindowLongPtrW(hWnd, GWLP_USERDATA, 0);
+            // 主动收起早已交换掉 overlay；只有外部销毁才在这里取消一次。
+            if (overlay == hWnd) {
+                auto keepAlive = shared_from_this();
+                overlay = nullptr;
+                dragging = false;
+                complete(Status::cancelled);
+            }
             return 0;
+        }
         default:
             break;
         }
@@ -1028,12 +1237,15 @@ struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
                                   kOverlayClassName, L"截图框选", WS_POPUP,
                                   virtX, virtY, virtW, virtH, nullptr, nullptr, inst, this);
         if (!overlay) return false;
-        SetLayeredWindowAttributes(overlay, 0, 165, LWA_ALPHA);
+        if (!SetLayeredWindowAttributes(overlay, 0, 165, LWA_ALPHA)) {
+            closeOverlay();
+            return false;
+        }
         ShowWindow(overlay, SW_SHOW);
-        SetForegroundWindow(overlay);
-        SetFocus(overlay);
+        if (overlay) SetForegroundWindow(overlay);
+        if (overlay) SetFocus(overlay);
         updateRegionAndRedraw();
-        return true;
+        return overlay != nullptr;
     }
 };
 
@@ -1042,37 +1254,25 @@ ScreenshotOcrController::ScreenshotOcrController(MainThreadPoster poster)
 }
 
 ScreenshotOcrController::~ScreenshotOcrController() {
-    // 析构时抑制回调，只负责关窗口
-    impl_->done = true;
-    impl_->callback = nullptr;
-    if (impl_->overlay) {
-        HWND h = impl_->overlay;
-        impl_->overlay = nullptr;
-        DestroyWindow(h);
-    }
+    cancel();
 }
 
-bool ScreenshotOcrController::start(CompleteCallback onComplete) {
-    // 复用 Impl 前若上一次仍在运行则拒绝
-    if (impl_->overlay && !impl_->done) return false;
-    // 创建一个新的干净状态块，避免上一轮回调悬挂共享状态
-    auto fresh = std::make_shared<Impl>(impl_->poster);
-    fresh->callback = std::move(onComplete);
-    if (!fresh->createOverlayWindow()) {
-        return false;
+void ScreenshotOcrController::start(std::function<void()> onRecognizing, CompleteCallback onComplete) {
+    cancel();
+    try {
+        impl_ = std::make_shared<Impl>(impl_->poster);
+    } catch (const std::bad_alloc&) {
+        onComplete(Status::failed, {});
+        return;
     }
-    impl_ = fresh;
-    return true;
+    auto current = impl_;
+    current->onRecognizing = std::move(onRecognizing);
+    current->callback = std::move(onComplete);
+    if (!current->createOverlayWindow()) current->complete(Status::captureFailed);
 }
 
 void ScreenshotOcrController::cancel() {
-    if (!impl_) return;
-    if (!impl_->done && impl_->overlay) {
-        impl_->finishOverlay(true);
-    } else {
-        impl_->done = true;
-        impl_->callback = nullptr;
-    }
+    impl_->cancel();
 }
 
 } // namespace dandan
