@@ -7,7 +7,9 @@
 #include <ole2.h>
 #include <oleauto.h>
 #include <oleacc.h>
+#include <wrl/client.h>
 #include <uiautomation.h>
+#include <UIAutomationClient.h>
 #include <shellapi.h>
 #include <thread>
 #include <atomic>
@@ -27,7 +29,6 @@
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.Ocr.h>
 #include <winrt/Windows.Storage.Streams.h>
-#include <memorybuffer.h>
 
 namespace dandan {
 
@@ -443,7 +444,6 @@ struct SelectionOrbController::Impl {
     }
 
     void createOrbWindow();
-    void drawOrb(HDC hdc);
     void startPrecheck() {
         if (!enabled) return;
         HWND fg = GetForegroundWindow();
@@ -583,14 +583,14 @@ struct SelectionOrbController::Impl {
         HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
         HGDIOBJ oldBmp = SelectObject(mem, bmp);
 
-        HBRUSH bgBrush = CreateSolidColorBrush(systemPrefersDark() ? RGB(31, 31, 29) : RGB(255, 255, 255));
+        HBRUSH bgBrush = CreateSolidBrush(systemPrefersDark() ? RGB(31, 31, 29) : RGB(255, 255, 255));
         FillRect(mem, &client, bgBrush);
         DeleteObject(bgBrush);
 
         double s = std::max(0.3, entranceScale);
         int pad = static_cast<int>(std::round((1.0 - std::min(1.0, s)) * (w / 2.0)));
         RECT card{pad, pad, w - pad, h - pad};
-        HBRUSH cardBrush = CreateSolidColorBrush(systemPrefersDark() ? RGB(31, 31, 29) : RGB(255, 255, 255));
+        HBRUSH cardBrush = CreateSolidBrush(systemPrefersDark() ? RGB(31, 31, 29) : RGB(255, 255, 255));
         HPEN borderPen = CreatePen(PS_SOLID, 1, systemPrefersDark() ? RGB(60, 60, 58) : RGB(224, 224, 218));
         HGDIOBJ oldBrush = SelectObject(mem, cardBrush);
         HGDIOBJ oldPen = SelectObject(mem, borderPen);
@@ -626,7 +626,6 @@ struct SelectionOrbController::Impl {
         return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
-    void createOrbWindow();
 };
 
 void SelectionOrbController::Impl::createOrbWindow() {
@@ -662,9 +661,7 @@ void SelectionOrbController::setEnabled(bool enabled, const SettingsStore& setti
     if (enabled) {
         impl_->installHooks();
     } else {
-        impl_->stop();
-        // stop 会把 enabled 置 false，已满足
-        impl_->enabled = false;
+        stop();
     }
 }
 
@@ -758,14 +755,14 @@ struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
 
     void paintOverlay(HDC hdc) {
         RECT client{0, 0, virtW, virtH};
-        HBRUSH black = CreateSolidColorBrush(RGB(10, 10, 10));
+        HBRUSH black = CreateSolidBrush(RGB(10, 10, 10));
         FillRect(hdc, &client, black);
         DeleteObject(black);
 
         RECT sel = selectionRectScreen();
         RECT cr{ sel.left - virtX, sel.top - virtY, sel.right - virtX, sel.bottom - virtY };
         if (cr.right - cr.left >= 2 && cr.bottom - cr.top >= 2) {
-            HBRUSH white = CreateSolidColorBrush(RGB(255, 255, 255));
+            HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
             // 边框画在洞外四边外环，保证可见
             RECT top{cr.left - 2, cr.top - 2, cr.right + 2, cr.top};
             RECT bottom{cr.left - 2, cr.bottom, cr.right + 2, cr.bottom + 2};
@@ -849,11 +846,11 @@ struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
             return;
         }
 
-        int w = 0, h = 0;
-        std::vector<uint8_t> pixels = grabPixelsBGRA(rc, w, h);
+        int imgW = 0, imgH = 0;
+        std::vector<uint8_t> pixels = grabPixelsBGRA(rc, imgW, imgH);
 
         std::weak_ptr<Impl> weakSelf = weak_from_this();
-        std::thread([weakSelf, pixels = std::move(pixels), w, h]() mutable {
+        std::thread([weakSelf, pixels = std::move(pixels), imgW, imgH]() mutable {
             struct AptGuard {
                 bool active = false;
                 ~AptGuard() { if (active) winrt::uninit_apartment(); }
@@ -866,29 +863,22 @@ struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
                 using namespace winrt::Windows::Graphics::Imaging;
                 using namespace winrt::Windows::Media::Ocr;
                 using namespace winrt::Windows::Globalization;
+                using namespace winrt::Windows::Storage::Streams;
 
-                if (w > 0 && h > 0 && pixels.size() >= static_cast<size_t>(w) * h * 4) {
-                    SoftwareBitmap bmp(BitmapPixelFormat::Bgra8, w, h, BitmapAlphaMode::Premultiplied);
+                if (imgW > 0 && imgH > 0 && pixels.size() >= static_cast<size_t>(imgW) * imgH * 4) {
+                    // 纯内存流：用 WinRT BitmapEncoder 编码无损 BMP 再解码出 SoftwareBitmap（不落盘、无手动指针互操作）
+                    SoftwareBitmap bmp(nullptr);
                     {
-                        BitmapBuffer buf = bmp.LockBuffer(BitmapBufferAccessMode::Write);
-                        auto reference = buf.CreateReference();
-                        winrt::com_ptr<IMemoryBufferByteAccess> access;
-                        HRESULT hr = winrt::get_abi(reference)->QueryInterface(
-                            __uuidof(IMemoryBufferByteAccess),
-                            reinterpret_cast<void**>(winrt::put_abi(access)));
-                        if (SUCCEEDED(hr) && access) {
-                            uint8_t* data = nullptr;
-                            uint32_t capacity = 0;
-                            winrt::check_hresult(access->GetBuffer(&data, &capacity));
-                            auto plane = buf.GetPlaneDescription(0);
-                            uint32_t rowBytes = static_cast<uint32_t>(w) * 4;
-                            for (int row = 0; row < h; ++row) {
-                                size_t dstOffset = static_cast<size_t>(plane.StartIndex) + static_cast<size_t>(row) * plane.Stride;
-                                if (dstOffset + rowBytes <= capacity) {
-                                    memcpy(data + dstOffset, pixels.data() + static_cast<size_t>(row) * rowBytes, rowBytes);
-                                }
-                            }
-                        }
+                        InMemoryRandomAccessStream stream;
+                        BitmapEncoder encoder = BitmapEncoder::CreateAsync(BitmapEncoder::BmpEncoderId(), stream).get();
+                        auto pixelView = winrt::array_view<const uint8_t>(pixels.data(), static_cast<uint32_t>(pixels.size()));
+                        encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore,
+                                             static_cast<uint32_t>(imgW), static_cast<uint32_t>(imgH),
+                                             96.0f, 96.0f, pixelView);
+                        encoder.FlushAsync().get();
+                        stream.Seek(0);
+                        BitmapDecoder decoder = BitmapDecoder::CreateAsync(stream).get();
+                        bmp = decoder.GetSoftwareBitmapAsync().get();
                     }
 
                     OcrEngine engine = nullptr;
@@ -901,12 +891,19 @@ struct ScreenshotOcrController::Impl : std::enable_shared_from_this<Impl> {
                     if (!engine) {
                         engine = OcrEngine::TryCreateFromUserProfileLanguages();
                     }
-                    if (engine) {
+                    if (engine && bmp) {
                         auto result = engine.RecognizeAsync(bmp).get();
                         std::vector<OcrBox> boxes;
-                        for (auto const& line : result.Lines()) {
-                            for (auto const& word : line.Words()) {
-                                std::wstring wtext(word.Text().c_str(), word.Text().size());
+                        auto lines = result.Lines();
+                        uint32_t lineCount = lines ? lines.Size() : 0;
+                        for (uint32_t li = 0; li < lineCount; ++li) {
+                            auto line = lines.GetAt(li);
+                            auto words = line.Words();
+                            uint32_t wordCount = words ? words.Size() : 0;
+                            for (uint32_t wi = 0; wi < wordCount; ++wi) {
+                                auto word = words.GetAt(wi);
+                                winrt::hstring wht = word.Text();
+                                std::wstring wtext(wht.c_str(), wht.size());
                                 if (trim(wideToUtf8(wtext)).empty()) continue;
                                 auto r = word.BoundingRect();
                                 boxes.push_back(OcrBox{ wideToUtf8(wtext), r.X, r.Y, r.Width, r.Height });

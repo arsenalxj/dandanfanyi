@@ -51,7 +51,7 @@ void drawBrandBitmap(Canvas& c, const std::wstring& path, ID2D1RenderTarget*& ca
         }
     }
     if (bmp && c.target()) {
-        c.target()->DrawBitmap(bmp.Get(), &rectDip, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
+        c.target()->DrawBitmap(bmp.Get(), &rectDip, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
     }
 }
 

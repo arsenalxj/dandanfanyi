@@ -159,6 +159,8 @@ private:
     size_t lastObservedSourceUtf16Len_ = 0;
 
     // 截图任务现场保存
+    bool isRecognizing_ = false;
+    std::wstring captureStatus_;
     bool captureInProgress_ = false;
     uint64_t captureToken_ = 0;
     bool hadWindowBeforeCapture_ = false;

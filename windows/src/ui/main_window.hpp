@@ -131,10 +131,11 @@ private:
     // D3D11 + DXGI + D2D1.1 + DirectComposition
     Microsoft::WRL::ComPtr<ID3D11Device> d3dDevice_;
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice_;
-    Microsoft::WRL::ComPtr<IDXGISwapChain> swapChain_;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain_;
     Microsoft::WRL::ComPtr<IDCompositionDevice> dcompDevice_;
     Microsoft::WRL::ComPtr<IDCompositionTarget> compTarget_;
     Microsoft::WRL::ComPtr<IDCompositionVisual> rootVisual_;
+    Microsoft::WRL::ComPtr<IDCompositionVisual3> rootVisual3_;
     Microsoft::WRL::ComPtr<IDCompositionMatrixTransform> matrixTransform_;
     Microsoft::WRL::ComPtr<ID2D1Factory1> d2dFactory_;
     Microsoft::WRL::ComPtr<ID2D1Device> d2dDevice_;

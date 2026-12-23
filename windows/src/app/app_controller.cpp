@@ -445,7 +445,7 @@ void AppController::presentPanel(PlacementKind kind, bool activateAndFocus, bool
         nii.hWnd = trayData_.hWnd;
         nii.uID = trayData_.uID;
         RECT iconRect{};
-        bool gotRect = (SHELL_NotifyIconGetRect(&nii, &iconRect) == S_OK);
+        bool gotRect = (Shell_NotifyIconGetRect(&nii, &iconRect) == S_OK);
         POINT cursor{};
         GetCursorPos(&cursor);
         if (!gotRect) iconRect = RECT{cursor.x - 10, cursor.y - 20, cursor.x + 10, cursor.y + 2};

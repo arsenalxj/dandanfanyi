@@ -4,6 +4,7 @@
 #define NOMINMAX
 #endif
 #include <d2d1helper.h>
+#include <windowsx.h>
 #include <dwrite_2.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -168,11 +169,12 @@ void MainWindow::initRendering() {
     if (dcompDevice_) {
         dcompDevice_->CreateTargetForHwnd(hwnd_, TRUE, &compTarget_);
         dcompDevice_->CreateVisual(&rootVisual_);
+        if (rootVisual_) rootVisual_->QueryInterface(IID_PPV_ARGS(&rootVisual3_));
         dcompDevice_->CreateMatrixTransform(&matrixTransform_);
         if (matrixTransform_ && rootVisual_) {
             matrixTransform_->SetMatrix(D2D1::Matrix3x2F::Identity());
             rootVisual_->SetTransform(matrixTransform_.Get());
-            rootVisual_->SetOpacity(1.0f);
+            if (rootVisual3_) rootVisual3_->SetOpacity(1.0f);
         }
         if (compTarget_ && rootVisual_) compTarget_->SetRoot(rootVisual_.Get());
         dcompDevice_->Commit();
@@ -189,6 +191,7 @@ void MainWindow::destroyRendering() {
     }
     matrixTransform_.Reset();
     rootVisual_.Reset();
+    rootVisual3_.Reset();
     compTarget_.Reset();
     swapChain_.Reset();
     dcompDevice_.Reset();
@@ -530,7 +533,7 @@ void MainWindow::syncVisualToFinal() {
     if (matrixTransform_) {
         matrixTransform_->SetMatrix(D2D1::Matrix3x2F::Identity());
     }
-    if (rootVisual_) rootVisual_->SetOpacity(1.0f);
+    if (rootVisual3_) rootVisual3_->SetOpacity(1.0f);
     if (dcompDevice_) dcompDevice_->Commit();
     applyChildVisibility(true);
     syncChildLayout(childLayout_);
@@ -695,7 +698,7 @@ void MainWindow::tickAnimations(double nowSec) {
         m._31 = static_cast<float>(anchorX * (1.0 - s));
         m._32 = static_cast<float>(anchorY * (1.0 - s) + dyPx);
         if (matrixTransform_) matrixTransform_->SetMatrix(m);
-        if (rootVisual_) rootVisual_->SetOpacity(static_cast<float>(std::clamp(alpha, 0.0, 1.0)));
+        if (rootVisual3_) rootVisual3_->SetOpacity(static_cast<float>(std::clamp(alpha, 0.0, 1.0)));
         needCommit = true;
 
         if (!entranceScaleTrack_.active(nowSec) && !entranceAlpha_.active(nowSec)) {
@@ -723,7 +726,7 @@ void MainWindow::tickAnimations(double nowSec) {
         m._31 = static_cast<float>(anchorX * (1.0 - s));
         m._32 = static_cast<float>(anchorY * (1.0 - s) + dyPx);
         if (matrixTransform_) matrixTransform_->SetMatrix(m);
-        if (rootVisual_) rootVisual_->SetOpacity(static_cast<float>(1.0 - e));
+        if (rootVisual3_) rootVisual3_->SetOpacity(static_cast<float>(1.0 - e));
         needCommit = true;
 
         if (t >= 1.0) {

@@ -19,6 +19,8 @@
 using Microsoft::WRL::ComPtr;
 
 namespace dandan {
+
+namespace { constexpr double kPi = 3.14159265358979323846; }
 namespace {
 
 // 单 UI 线程访问的动效开关缓存（不使用原子量）
@@ -87,14 +89,13 @@ void drawPolyPath(ID2D1RenderTarget* rt, ID2D1StrokeStyle* strokeStyle,
         sink->AddLines(pts.data() + 1, static_cast<UINT32>(pts.size() - 1));
         sink->EndFigure(closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
     }
-    sink->End();
-    sink->Close();
+        sink->Close();
     sink.Reset();
 
     if (fill) {
         rt->FillGeometry(geometry.Get(), brush);
     } else {
-        rt->StrokeGeometry(geometry.Get(), brush, strokeWidth, strokeStyle);
+        rt->DrawGeometry(geometry.Get(), brush, strokeWidth, strokeStyle);
     }
 }
 
@@ -129,7 +130,7 @@ float lineHeightFor(float fontSize, float extra) {
 void applyLayoutLineSpacing(IDWriteTextLayout* layout, float lineHeight) {
     if (!layout) return;
     ComPtr<IDWriteTextLayout2> layout2;
-    if (SUCCEEDED(layout->As(&layout2)) && layout2) {
+    if (SUCCEEDED(layout->QueryInterface(IID_PPV_ARGS(&layout2))) && layout2) {
         layout2->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_ABSOLUTE, lineHeight, lineHeight);
     }
 }
@@ -200,10 +201,6 @@ public:
         return S_OK;
     }
 
-    FLOAT STDMETHODCALLTYPE GetPixelsPerDip(void* /*clientDrawingContext*/) override {
-        return 96.0f;
-    }
-
     HRESULT STDMETHODCALLTYPE DrawGlyphRun(
         void* /*clientDrawingContext*/, FLOAT baselineOriginX, FLOAT baselineOriginY,
         DWRITE_MEASURING_MODE measuringMode, const DWRITE_GLYPH_RUN* glyphRun,
@@ -216,8 +213,8 @@ public:
         if (!brush) return S_OK;
         rt_->DrawGlyphRun(
             D2D1::Point2F(originX_ + baselineOriginX, originY_ + baselineOriginY),
-            reinterpret_cast<const D2D1_GLYPH_RUN*>(glyphRun),
-            reinterpret_cast<const D2D1_GLYPH_RUN_DESCRIPTION*>(glyphRunDescription),
+            glyphRun,
+            glyphRunDescription,
             brush, static_cast<D2D1_MEASURING_MODE>(measuringMode));
         return S_OK;
     }
@@ -590,7 +587,7 @@ void Canvas::strokeRoundRect(const D2D1_RECT_F& r, float radius, Color c, float 
     applyBrushColor(c);
     if (!solidBrush_) return;
     const D2D1_ROUNDED_RECT rr{ r, radius, radius };
-    rt_->StrokeRoundedRectangle(rr, solidBrush_.Get(), strokeWidth);
+    rt_->DrawRoundedRectangle(rr, solidBrush_.Get(), strokeWidth);
 }
 
 void Canvas::fillEllipse(float cx, float cy, float rx, float ry, Color c) {
@@ -695,7 +692,7 @@ float Canvas::measureTextWidth(const std::wstring& text, float fontSize, int wei
     DWRITE_LINE_METRICS lineMetrics[4]{};
     UINT32 actualCount = 0;
     if (SUCCEEDED(layout->GetLineMetrics(lineMetrics, 4, &actualCount)) && actualCount > 0) {
-        return lineMetrics[0].widthIncludingTrailingWhitespace;
+        return lineMetrics[0].width;
     }
     DWRITE_TEXT_METRICS metrics{};
     if (SUCCEEDED(layout->GetMetrics(&metrics))) {
