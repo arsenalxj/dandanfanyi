@@ -1,0 +1,34 @@
+#include "resource.h"
+#include <windows.h>
+
+IDI_APP_ICON   ICON "resources/AppIcon.ico"
+IDI_TRAY_LIGHT ICON "resources/tray_light.ico"
+IDI_TRAY_DARK  ICON "resources/tray_dark.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "Dandan"
+            VALUE "FileDescription", "蛋蛋翻译"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "InternalName", "Dandan"
+            VALUE "OriginalFilename", "Dandan.exe"
+            VALUE "ProductName", "蛋蛋翻译"
+            VALUE "ProductVersion", "1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
