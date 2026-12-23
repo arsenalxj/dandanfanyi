@@ -840,7 +840,7 @@ void Canvas::drawRichText(const std::wstring& text, const std::vector<TextRun>& 
         return;
     }
 
-    RichTextRenderer renderer{rt_.Get(), boxDip.left, boxDip.top, fallbackBrush.Get()};
+    RichTextRenderer renderer{rt_, boxDip.left, boxDip.top, fallbackBrush.Get()};
     layout->Draw(nullptr, &renderer, 0.0f, 0.0f);
     // runBrushes 与 fallbackBrush 在 Draw 完成后析构，生命周期覆盖整个绘制过程
 }
